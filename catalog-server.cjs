@@ -1,0 +1,97 @@
+const { createServer } = require('node:http');
+const https = require('node:https');
+const { timingSafeEqual } = require('node:crypto');
+const { readFileSync, statSync } = require('node:fs');
+const path = require('node:path');
+const { openCatalog } = require('./catalog.cjs');
+const catalogOperations = [
+  'find', 'suggestInternalCode', 'saveProduct', 'assignBarcode', 'deleteProduct',
+  'listQuotationItems', 'addQuotationItem', 'updateQuotationItem', 'deleteQuotationItem',
+  'listQuotations', 'saveQuotation', 'deleteQuotation',
+  'listBrands', 'saveBrand', 'deleteBrand', 'listCategories', 'saveCategory', 'deleteCategory',
+  'updateProducts', 'importProducts', 'listProductPhotos', 'listProducts',
+];
+
+const maxRequestBytes = 128 * 1024 * 1024;
+const operations = new Set(catalogOperations);
+
+function createCatalogServer(catalog, token, tls) {
+  if (!/^[a-f0-9]{64}$/i.test(token ?? '')) {
+    throw new Error('MARKET_SERVER_TOKEN debe contener 64 caracteres hexadecimales.');
+  }
+  const authorization = Buffer.from('Bearer ' + token);
+  const handle = async (request, response) => {
+    function reply(status, body) {
+      response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      response.end(JSON.stringify(body));
+    }
+
+    if (request.method !== 'POST' || request.url !== '/api/v1/catalog') {
+      request.resume();
+      return reply(404, { error: 'Ruta no disponible.' });
+    }
+    const provided = Buffer.from(request.headers.authorization ?? '');
+    if (provided.length !== authorization.length || !timingSafeEqual(provided, authorization)) {
+      request.resume();
+      return reply(401, { error: 'Acceso no autorizado.' });
+    }
+    if (request.headers['content-type'] !== 'application/json') {
+      request.resume();
+      return reply(415, { error: 'Se requiere JSON.' });
+    }
+
+    let payload;
+    try {
+      let bytes = 0;
+      const chunks = [];
+      for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+        bytes += chunk.length;
+        if (bytes > maxRequestBytes) {
+          response.setHeader('Connection', 'close');
+          return reply(413, { error: 'La solicitud es demasiado grande.' });
+        }
+        chunks.push(chunk);
+      }
+      payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    } catch {
+      return reply(400, { error: 'Solicitud inválida.' });
+    }
+
+    const { operation, args } = payload ?? {};
+    if (!operations.has(operation) || !Array.isArray(args) || args.length > 4) {
+      return reply(400, { error: 'Operación inválida.' });
+    }
+    if (operation === 'saveProduct' && args[1] !== null && !/^[a-f0-9]{64}$/.test(args[2] ?? '')) {
+      return reply(400, { error: 'Se requiere la revisión original del producto.' });
+    }
+
+    try {
+      return reply(200, { result: catalog[operation](...args) });
+    } catch {
+      return reply(500, { error: 'No se pudo completar la operación.' });
+    }
+  };
+
+  return tls ? https.createServer(tls, handle) : createServer(handle);
+}
+
+if (require.main === module) {
+  const { MARKET_DB_PATH: filename, MARKET_SERVER_TOKEN: token, MARKET_TLS_CERT: certPath, MARKET_TLS_KEY: keyPath } = process.env;
+  const host = process.env.MARKET_BIND_HOST ?? '127.0.0.1';
+  const port = Number(process.env.MARKET_PORT ?? 4180);
+  if (!filename || !path.isAbsolute(filename) || !statSync(filename, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error('MARKET_DB_PATH debe apuntar al archivo products.sqlite existente.');
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('MARKET_PORT inválido.');
+  if (Boolean(certPath) !== Boolean(keyPath)) throw new Error('Configura MARKET_TLS_CERT y MARKET_TLS_KEY juntos.');
+  const tls = certPath && { cert: readFileSync(certPath), key: readFileSync(keyPath) };
+  const catalog = openCatalog(filename);
+  const server = createCatalogServer(catalog, token, tls);
+  server.on('error', (error) => { console.error(error.message); process.exitCode = 1; catalog.close(); });
+  server.listen(port, host, () => console.log('Catálogo disponible en ' + host + ':' + port));
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.once(signal, () => server.close(() => catalog.close()));
+  }
+}
+
+module.exports = { createCatalogServer };

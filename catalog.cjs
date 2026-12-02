@@ -1,0 +1,637 @@
+const { DatabaseSync } = require('node:sqlite');
+const { createHash, randomInt, randomUUID } = require('node:crypto');
+
+const productFields = ['code', 'name'];
+
+function productRevision(product) {
+  return createHash('sha256').update(JSON.stringify(product)).digest('hex');
+}
+
+function isPrice(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function isCalendarDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(value + 'T00:00:00Z');
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function isPhoto(value) {
+  return value === undefined || value === null || (
+    typeof value === 'string' && value.length <= 2796240 &&
+    /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(value)
+  );
+}
+
+function importGroupResolver(entries, defaultAlias) {
+  const exact = new Map();
+  const normalized = new Map();
+  const normalize = (name) => name.normalize('NFD').replace(/\p{M}/gu, '').replace(/\s+/g, ' ');
+  for (const { id, name } of entries) {
+    const key = name.toLowerCase();
+    exact.set(key, id);
+    const folded = normalize(key);
+    normalized.set(folded, normalized.has(folded) ? null : id);
+  }
+
+  return (value) => {
+    if (typeof value !== 'string') return null;
+    const key = value.trim().toLowerCase();
+    if (!key) return 1;
+    const folded = normalize(key);
+    return exact.get(key) ?? (folded === defaultAlias ? 1 : normalized.get(folded)) ?? null;
+  };
+}
+
+function openCatalog(filename) {
+  const db = new DatabaseSync(filename, { timeout: 5000 });
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const { user_version: version } = db.prepare('PRAGMA user_version').get();
+    if (version === 0) {
+      db.exec(`
+        CREATE TABLE products (
+          code TEXT PRIMARY KEY,
+          barcode TEXT NOT NULL UNIQUE,
+          name TEXT NOT NULL,
+          brand TEXT NOT NULL,
+          category TEXT NOT NULL,
+          size TEXT NOT NULL,
+          price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+          image_key TEXT
+        ) STRICT
+      `);
+      db.exec('PRAGMA user_version = 1');
+    }
+    if (version < 2) {
+      db.exec(`
+        ALTER TABLE products ADD COLUMN buy_price_cents INTEGER CHECK (buy_price_cents >= 0);
+        ALTER TABLE products ADD COLUMN offer_price_cents INTEGER CHECK (offer_price_cents >= 0);
+        PRAGMA user_version = 2;
+      `);
+    }
+    if (version < 3) {
+      db.exec(`
+        ALTER TABLE products ADD COLUMN secondary_code TEXT;
+        ALTER TABLE products ADD COLUMN description TEXT;
+        CREATE UNIQUE INDEX products_secondary_code ON products (secondary_code);
+        PRAGMA user_version = 3;
+      `);
+    }
+    if (version < 4) {
+      db.exec(`
+        ALTER TABLE products ADD COLUMN barcode_format TEXT;
+        PRAGMA user_version = 4;
+      `);
+    }
+    if (version < 5) {
+      db.exec(`
+        CREATE TABLE brands (
+          id INTEGER PRIMARY KEY,
+          name TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (length(trim(name)) > 0)
+        ) STRICT;
+        INSERT INTO brands (id, name) VALUES (1, 'Generic');
+        INSERT OR IGNORE INTO brands (name)
+          SELECT trim(brand) FROM products WHERE trim(brand) <> '' ORDER BY code;
+
+        CREATE TABLE products_with_brand (
+          code TEXT PRIMARY KEY,
+          barcode TEXT NOT NULL UNIQUE,
+          name TEXT NOT NULL,
+          brand_id INTEGER NOT NULL DEFAULT 1 REFERENCES brands(id) ON DELETE RESTRICT,
+          category TEXT NOT NULL,
+          size TEXT NOT NULL,
+          price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+          image_key TEXT,
+          buy_price_cents INTEGER CHECK (buy_price_cents >= 0),
+          offer_price_cents INTEGER CHECK (offer_price_cents >= 0),
+          secondary_code TEXT,
+          description TEXT,
+          barcode_format TEXT
+        ) STRICT;
+
+        INSERT INTO products_with_brand
+          (code, barcode, name, brand_id, category, size, price_cents, image_key,
+           buy_price_cents, offer_price_cents, secondary_code, description, barcode_format)
+        SELECT p.code, p.barcode, p.name, coalesce(b.id, 1), p.category, p.size, p.price_cents, p.image_key,
+          p.buy_price_cents, p.offer_price_cents, p.secondary_code, p.description, p.barcode_format
+        FROM products p LEFT JOIN brands b ON b.name = trim(p.brand);
+
+        DROP TABLE products;
+        ALTER TABLE products_with_brand RENAME TO products;
+        CREATE UNIQUE INDEX products_secondary_code ON products (secondary_code);
+        CREATE INDEX products_brand_id ON products (brand_id);
+        PRAGMA user_version = 5;
+      `);
+    }
+    if (version < 6) {
+      db.exec('ALTER TABLE brands ADD COLUMN image_url TEXT; PRAGMA user_version = 6;');
+    }
+    if (version < 7) {
+      db.exec(`
+        CREATE TABLE categories (
+          id INTEGER PRIMARY KEY,
+          name TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (length(trim(name)) > 0)
+        ) STRICT;
+        INSERT INTO categories (id, name) VALUES (1, 'Uncategorized');
+        INSERT OR IGNORE INTO categories (name)
+          SELECT trim(category) FROM products WHERE trim(category) <> '' ORDER BY code;
+
+        CREATE TABLE products_with_category (
+          code TEXT PRIMARY KEY,
+          barcode TEXT NOT NULL UNIQUE,
+          name TEXT NOT NULL,
+          brand_id INTEGER NOT NULL DEFAULT 1 REFERENCES brands(id) ON DELETE RESTRICT,
+          category_id INTEGER NOT NULL DEFAULT 1 REFERENCES categories(id) ON DELETE RESTRICT,
+          size TEXT NOT NULL,
+          price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+          image_key TEXT,
+          buy_price_cents INTEGER CHECK (buy_price_cents >= 0),
+          offer_price_cents INTEGER CHECK (offer_price_cents >= 0),
+          secondary_code TEXT,
+          description TEXT,
+          barcode_format TEXT
+        ) STRICT;
+        INSERT INTO products_with_category
+          (code, barcode, name, brand_id, category_id, size, price_cents, image_key,
+           buy_price_cents, offer_price_cents, secondary_code, description, barcode_format)
+        SELECT p.code, p.barcode, p.name, p.brand_id, coalesce(c.id, 1), p.size, p.price_cents, p.image_key,
+          p.buy_price_cents, p.offer_price_cents, p.secondary_code, p.description, p.barcode_format
+        FROM products p LEFT JOIN categories c ON c.name = trim(p.category);
+        DROP TABLE products;
+        ALTER TABLE products_with_category RENAME TO products;
+        CREATE UNIQUE INDEX products_secondary_code ON products (secondary_code);
+        CREATE INDEX products_brand_id ON products (brand_id);
+        CREATE INDEX products_category_id ON products (category_id);
+        PRAGMA user_version = 7;
+      `);
+    }
+    if (version < 9) {
+      db.exec(`
+        CREATE TABLE products_with_optional_details (
+          code TEXT PRIMARY KEY,
+          barcode TEXT UNIQUE,
+          name TEXT NOT NULL,
+          brand_id INTEGER NOT NULL DEFAULT 1 REFERENCES brands(id) ON DELETE RESTRICT,
+          category_id INTEGER NOT NULL DEFAULT 1 REFERENCES categories(id) ON DELETE RESTRICT,
+          size TEXT,
+          price_cents INTEGER CHECK (price_cents >= 0),
+          image_key TEXT,
+          buy_price_cents INTEGER CHECK (buy_price_cents >= 0),
+          offer_price_cents INTEGER CHECK (offer_price_cents >= 0),
+          secondary_code TEXT,
+          description TEXT,
+          barcode_format TEXT
+        ) STRICT;
+        INSERT INTO products_with_optional_details
+          (code, barcode, name, brand_id, category_id, size, price_cents, image_key,
+           buy_price_cents, offer_price_cents, secondary_code, description, barcode_format)
+        SELECT code, barcode, name, brand_id, category_id, size, price_cents, image_key,
+          buy_price_cents, offer_price_cents, secondary_code, description, barcode_format
+        FROM products;
+        DROP TABLE products;
+        ALTER TABLE products_with_optional_details RENAME TO products;
+        CREATE UNIQUE INDEX products_secondary_code ON products (secondary_code);
+        CREATE INDEX products_brand_id ON products (brand_id);
+        CREATE INDEX products_category_id ON products (category_id);
+        PRAGMA user_version = 9;
+      `);
+    }
+    if (version < 10) {
+      db.exec('ALTER TABLE products ADD COLUMN item_code_missing INTEGER NOT NULL DEFAULT 0 CHECK (item_code_missing IN (0, 1)); PRAGMA user_version = 10;');
+    }
+    if (version < 11) {
+      db.exec(`
+        ALTER TABLE products ADD COLUMN offer_enabled INTEGER NOT NULL DEFAULT 0 CHECK (offer_enabled IN (0, 1));
+        ALTER TABLE products ADD COLUMN offer_ends_on TEXT;
+        PRAGMA user_version = 11;
+      `);
+    }
+    if (version < 13) {
+      db.exec(`
+        DROP INDEX products_secondary_code;
+        CREATE INDEX products_secondary_code ON products (secondary_code COLLATE NOCASE);
+        PRAGMA user_version = 13;
+      `);
+    }
+    if (version < 14) {
+      db.exec('ALTER TABLE products ADD COLUMN stock INTEGER NOT NULL DEFAULT 0 CHECK (stock BETWEEN 0 AND 9007199254740991); PRAGMA user_version = 14;');
+    }
+    if (version < 15) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS quotations (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        ) STRICT;
+        PRAGMA user_version = 15;
+      `);
+    }
+    if (version < 16) {
+      db.exec(`
+        ALTER TABLE products ADD COLUMN unit TEXT CHECK (unit IN ('bolsa', 'pieza', 'kilo', 'litro'));
+        ALTER TABLE products ADD COLUMN content TEXT;
+        PRAGMA user_version = 16;
+      `);
+    }
+    if (version < 17) {
+      db.exec(`
+        CREATE TABLE quotation_items (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          quotation_id INTEGER NOT NULL REFERENCES quotations(id) ON DELETE CASCADE,
+          product_code TEXT REFERENCES products(code) ON UPDATE CASCADE ON DELETE SET NULL,
+          item_code TEXT,
+          product_name TEXT NOT NULL,
+          unit TEXT,
+          quantity INTEGER NOT NULL CHECK (quantity BETWEEN 1 AND 9007199254740991),
+          UNIQUE (quotation_id, product_code)
+        ) STRICT;
+        CREATE INDEX quotation_items_product ON quotation_items (product_code);
+        PRAGMA user_version = 17;
+      `);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+
+  const listQuotations = db.prepare('SELECT id, name, created_at AS createdAt FROM quotations ORDER BY id DESC');
+  const insertQuotation = db.prepare('INSERT INTO quotations (name) VALUES (?) RETURNING id, name, created_at AS createdAt');
+  const renameQuotation = db.prepare('UPDATE quotations SET name = ? WHERE id = ? RETURNING id, name, created_at AS createdAt');
+  const removeQuotation = db.prepare('DELETE FROM quotations WHERE id = ?');
+  const quotationExists = db.prepare('SELECT 1 FROM quotations WHERE id = ?');
+  const listQuotationItems = db.prepare(`
+    SELECT id, item_code AS itemCode, product_name AS name, unit, quantity
+    FROM quotation_items WHERE quotation_id = ? ORDER BY id
+  `);
+  const addQuotationItem = db.prepare(`
+    INSERT INTO quotation_items (quotation_id, product_code, item_code, product_name, unit, quantity)
+    SELECT ?, code, CASE WHEN item_code_missing = 0 THEN code END, name, unit, ? FROM products WHERE code = ?
+    ON CONFLICT (quotation_id, product_code) DO UPDATE SET quantity = quantity + excluded.quantity
+    WHERE quantity <= 9007199254740991 - excluded.quantity
+  `);
+  const updateQuotationItem = db.prepare('UPDATE quotation_items SET quantity = ? WHERE quotation_id = ? AND id = ?');
+  const deleteQuotationItem = db.prepare('DELETE FROM quotation_items WHERE quotation_id = ? AND id = ?');
+
+  const summaryColumns = 'code, CASE WHEN item_code_missing = 0 THEN code END AS itemCode, secondary_code AS secondaryCode, barcode, barcode_format AS barcodeFormat, description, name, brand_id AS brandId, (SELECT name FROM brands WHERE id = products.brand_id) AS brand, category_id AS categoryId, (SELECT name FROM categories WHERE id = products.category_id) AS category, size, price_cents AS priceCents, buy_price_cents AS buyPriceCents, offer_price_cents AS offerPriceCents, offer_enabled AS offerEnabled, offer_ends_on AS offerEndsOn, stock, unit, content';
+  const columns = `${summaryColumns}, image_key AS imageKey`;
+  const byCode = db.prepare(`SELECT ${columns} FROM products WHERE code = ?`);
+  const secondaryCodeUsedByOther = db.prepare('SELECT 1 FROM products WHERE secondary_code COLLATE NOCASE = ? AND code IS NOT ? LIMIT 1');
+  const byBarcode = db.prepare(`SELECT ${columns} FROM products WHERE barcode = ?`);
+  const internalCodePrefixes = new Map([
+    ['code', 'INT'],
+    ['secondaryCode', 'SEC'],
+    ['barcode', 'BAR'],
+  ]);
+  const byCaseInsensitiveCode = db.prepare(`
+    SELECT ${columns} FROM products
+    WHERE code COLLATE NOCASE = ? OR barcode COLLATE NOCASE = ? OR secondary_code COLLATE NOCASE = ?
+    LIMIT 2
+  `);
+  const photosByCode = db.prepare(`
+    SELECT code, image_key AS imageKey FROM products
+    WHERE code IN (SELECT value FROM json_each(?)) AND image_key IS NOT NULL
+  `);
+  const list = db.prepare(`SELECT ${summaryColumns} FROM products ORDER BY code`);
+
+  const insertProduct = db.prepare(`
+    INSERT INTO products (code, item_code_missing, secondary_code, barcode, barcode_format, description, name, brand_id, category_id, size, price_cents, buy_price_cents, offer_price_cents, offer_enabled, offer_ends_on, stock, unit, content, image_key)
+    VALUES (:code, :itemCodeMissing, :secondaryCode, :barcode, :barcodeFormat, :description, :name, :brandId, :categoryId, :size, :priceCents, :buyPriceCents, :offerPriceCents, :offerEnabled, :offerEndsOn, :stock, :unit, :content, :imageKey)
+    RETURNING ${columns}
+  `);
+
+  const remove = db.prepare('DELETE FROM products WHERE code = ?');
+
+  const update = db.prepare(`
+    UPDATE products SET code = :code, item_code_missing = :itemCodeMissing, secondary_code = :secondaryCode, barcode = :barcode, barcode_format = :barcodeFormat, description = :description, name = :name, brand_id = :brandId,
+      category_id = :categoryId, size = :size, price_cents = :priceCents, buy_price_cents = :buyPriceCents,
+      offer_price_cents = :offerPriceCents, offer_enabled = :offerEnabled, offer_ends_on = :offerEndsOn, stock = :stock, unit = :unit, content = :content, image_key = :imageKey
+    WHERE code = :originalCode RETURNING ${columns}
+  `);
+
+  const setProductBarcode = db.prepare(`
+    UPDATE products SET barcode = ?, barcode_format = NULL
+    WHERE code = ? AND barcode IS NULL
+    RETURNING ${columns}
+  `);
+
+  const brandById = db.prepare('SELECT id FROM brands WHERE id = ?');
+  const listBrands = db.prepare(`
+    SELECT id, name, image_url AS imageUrl, (SELECT count(*) FROM products WHERE brand_id = brands.id) AS productCount
+    FROM brands ORDER BY id <> 1, name
+  `);
+  const addBrand = db.prepare('INSERT INTO brands (name, image_url) VALUES (?, ?) ON CONFLICT(name) DO NOTHING');
+  const updateBrand = db.prepare(`
+    UPDATE OR IGNORE brands SET name = :name,
+      image_url = CASE WHEN :replacePhoto THEN :photo ELSE image_url END
+    WHERE id = :id
+  `);
+  const removeBrand = db.prepare(`
+    DELETE FROM brands WHERE id = ? AND id <> 1 AND NOT EXISTS (SELECT 1 FROM products WHERE brand_id = brands.id)
+  `);
+
+  const categoryById = db.prepare('SELECT id FROM categories WHERE id = ?');
+  const listCategories = db.prepare(`
+    SELECT id, name, (SELECT count(*) FROM products WHERE category_id = categories.id) AS productCount
+    FROM categories ORDER BY id <> 1, name
+  `);
+  const addCategory = db.prepare('INSERT INTO categories (name) VALUES (?) ON CONFLICT(name) DO NOTHING');
+  const updateCategory = db.prepare('UPDATE OR IGNORE categories SET name = ? WHERE id = ? AND id <> 1');
+  const removeCategory = db.prepare(`
+    DELETE FROM categories WHERE id = ? AND id <> 1
+      AND NOT EXISTS (SELECT 1 FROM products WHERE category_id = categories.id)
+  `);
+
+  function identifierTaken(value, originalCode, includeSecondary = true) {
+    const codeMatch = byCode.get(value);
+    const barcodeMatch = byBarcode.get(value);
+    return [codeMatch, barcodeMatch].some((match) => match && match.code !== originalCode) ||
+      (includeSecondary && !!secondaryCodeUsedByOther.get(value, originalCode));
+  }
+
+  function transaction(action, rollback = () => false) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = action();
+      db.exec(rollback(result) ? 'ROLLBACK' : 'COMMIT');
+      return result;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  function writeProduct(input, originalCode, importing = false) {
+    if (originalCode !== null && (typeof originalCode !== 'string' || !originalCode.trim())) {
+      return { status: 'invalid' };
+    }
+    if (!input || productFields.some((field) => typeof input[field] !== 'string')) {
+      return { status: 'invalid' };
+    }
+    const { priceCents, buyPriceCents, offerPriceCents } = input;
+    if (input.stock !== undefined && (!Number.isSafeInteger(input.stock) || input.stock < 0)) return { status: 'invalid-stock' };
+    if ([priceCents, buyPriceCents, offerPriceCents].some((price) => price != null && !isPrice(price))) {
+      return { status: 'invalid' };
+    }
+
+    const { photo } = input;
+    if (input.barcodeFormat != null && (typeof input.barcodeFormat !== 'string' || !/^[a-z0-9-]{1,48}$/i.test(input.barcodeFormat))) {
+      return { status: 'invalid' };
+    }
+    if ([input.barcode, input.secondaryCode, input.description, input.size, input.content].some((value) => value != null && typeof value !== 'string')) {
+      return { status: 'invalid' };
+    }
+    if (!isPhoto(photo)) return { status: 'invalid' };
+
+    const fields = Object.fromEntries(productFields.map((field) => [field, input[field].trim()]));
+    const existing = originalCode === null ? null : byCode.get(originalCode);
+    if (originalCode !== null && !existing) {
+      return { status: 'missing' };
+    }
+    const itemCodeMissing = !fields.code;
+    if (!importing && ((itemCodeMissing && existing?.itemCode !== null) || (!fields.name && existing?.name !== ''))) {
+      return { status: 'invalid' };
+    }
+    if (itemCodeMissing) {
+      fields.code = existing?.code ?? 'import-' + randomUUID();
+    }
+    const brandId = input.brandId === undefined ? existing?.brandId ?? 1 : input.brandId;
+    if (!Number.isSafeInteger(brandId) || !brandById.get(brandId)) {
+      return { status: 'invalid-brand' };
+    }
+    const categoryId = input.categoryId === undefined ? existing?.categoryId ?? 1 : input.categoryId;
+    if (!Number.isSafeInteger(categoryId) || !categoryById.get(categoryId)) {
+      return { status: 'invalid-category' };
+    }
+    const secondaryCode = input.secondaryCode === undefined ? existing?.secondaryCode ?? null : input.secondaryCode?.trim() || null;
+    const description = input.description === undefined ? existing?.description ?? null : input.description?.trim() || null;
+    const secondaryCodeTaken = secondaryCode !== null && identifierTaken(secondaryCode, originalCode, false);
+    const codeTaken = identifierTaken(fields.code, originalCode);
+    const barcode = input.barcode === undefined ? existing?.barcode ?? null : input.barcode?.trim() || null;
+    const barcodeTaken = barcode !== null && identifierTaken(barcode, originalCode);
+    if (codeTaken || barcodeTaken || secondaryCodeTaken) {
+      return { status: 'duplicate', codeTaken, barcodeTaken, secondaryCodeTaken };
+    }
+    const offerEnabled = input.offerEnabled ?? (existing?.offerEnabled === 1);
+    const offerEndsOn = input.offerEndsOn === undefined ? existing?.offerEndsOn ?? null : input.offerEndsOn;
+    const offerPrice = offerPriceCents === undefined ? existing?.offerPriceCents ?? null : offerPriceCents;
+    if (typeof offerEnabled !== 'boolean' || (offerEnabled && offerPrice === null) ||
+        (offerEndsOn !== null && !isCalendarDate(offerEndsOn))) return { status: 'invalid' };
+    const imageKey = photo === undefined ? existing?.imageKey ?? null : photo;
+    const barcodeFormat = barcode === null ? null : (input.barcodeFormat === undefined ? existing?.barcodeFormat ?? null : input.barcodeFormat);
+    const size = input.size === undefined ? existing?.size ?? null : input.size?.trim() || null;
+    const unit = input.unit === undefined ? existing?.unit ?? null : input.unit;
+    if (unit !== null && !['bolsa', 'pieza', 'kilo', 'litro'].includes(unit)) return { status: 'invalid-unit' };
+    const content = input.content === undefined ? existing?.content ?? null : input.content?.trim() || null;
+    const values = {
+      ...fields, unit, content, stock: input.stock ?? existing?.stock ?? 0, itemCodeMissing: Number(itemCodeMissing), barcode, brandId, categoryId, secondaryCode, description, barcodeFormat, size, imageKey,
+      priceCents: priceCents === undefined ? existing?.priceCents ?? null : priceCents,
+      buyPriceCents: buyPriceCents === undefined ? existing?.buyPriceCents ?? null : buyPriceCents,
+      offerPriceCents: offerPrice, offerEnabled: Number(offerEnabled), offerEndsOn,
+    };
+    const product = existing ? update.get({ ...values, originalCode }) : insertProduct.get(values);
+    return { status: 'saved', product: { ...product } };
+  }
+
+  function importRows(rows) {
+    if (!Array.isArray(rows) || rows.length === 0) throw Error('Selecciona al menos una fila de productos.');
+    return transaction(() => {
+      const errors = [];
+      const resolveBrand = importGroupResolver(listBrands.all(), 'generica');
+      const resolveCategory = importGroupResolver(listCategories.all(), 'sin categoria');
+      for (const row of rows) {
+        const input = row?.product;
+        const brandId = row?.brandName === undefined ? input?.brandId : resolveBrand(row.brandName);
+        const categoryId = row?.categoryName === undefined ? input?.categoryId : resolveCategory(row.categoryName);
+        if (brandId === null || categoryId === null) {
+          const [label, name] = brandId === null ? ['marca', row.brandName] : ['categoría', row.categoryName];
+          errors.push({ row: row.number, message: `No se pudo identificar la ${label} «${name}». Revisa el nombre en el catálogo.` });
+          continue;
+        }
+
+        const result = writeProduct(input && { ...input, brandId, categoryId }, null, true);
+        if (result.status === 'saved') continue;
+
+        let message = 'Revisa los datos del producto y sus precios.';
+        if (result.status === 'invalid-unit') message = 'Selecciona bolsa, pieza, kilo o litro como unidad.';
+        if (result.status === 'invalid-stock') message = 'El stock debe ser un número entero mayor o igual a cero.';
+        if (result.status === 'invalid-brand') message = 'La marca seleccionada no está disponible.';
+        if (result.status === 'invalid-category') message = 'La categoría seleccionada no está disponible.';
+        if (result.status === 'duplicate') {
+          const fields = [
+            result.codeTaken && 'código de producto',
+            result.barcodeTaken && 'código de barras',
+            result.secondaryCodeTaken && 'código secundario',
+          ].filter(Boolean);
+          message = 'Campos con valores que ya están en uso: ' + fields.join(', ') + '.';
+        }
+        errors.push({ row: row?.number, message });
+      }
+      return { count: errors.length ? 0 : rows.length, errors };
+    }, (result) => result.errors.length > 0);
+  }
+
+  return {
+    suggestInternalCode(field = 'code') {
+      const prefix = internalCodePrefixes.get(field);
+      if (!prefix) return null;
+      for (let attempt = 0; attempt < 32; attempt++) {
+        const digits = String(randomInt(1_000_000_000)).padStart(9, '0');
+        const code = prefix + '-' + digits;
+        if (!byCaseInsensitiveCode.get(code, code, code)) return code;
+      }
+      return null;
+    },
+    listQuotationItems(quotationId) {
+      return Number.isSafeInteger(quotationId) ? listQuotationItems.all(quotationId).map((item) => ({ ...item })) : [];
+    },
+    addQuotationItem(quotationId, productCode, quantity) {
+      if (!Number.isSafeInteger(quotationId) || typeof productCode !== 'string' || !Number.isSafeInteger(quantity) || quantity < 1) return false;
+      return transaction(() => !!quotationExists.get(quotationId) && addQuotationItem.run(quotationId, quantity, productCode).changes > 0);
+    },
+    updateQuotationItem(quotationId, id, quantity) {
+      return Number.isSafeInteger(quotationId) && Number.isSafeInteger(id) &&
+        Number.isSafeInteger(quantity) && quantity > 0 && updateQuotationItem.run(quantity, quotationId, id).changes > 0;
+    },
+    deleteQuotationItem(quotationId, id) {
+      return Number.isSafeInteger(quotationId) && Number.isSafeInteger(id) && deleteQuotationItem.run(quotationId, id).changes > 0;
+    },
+    listQuotations() {
+      return listQuotations.all().map((quotation) => ({ ...quotation }));
+    },
+    saveQuotation(name, id) {
+      if (typeof name !== 'string' || !name.trim() || (id !== null && (!Number.isSafeInteger(id) || id < 1))) {
+        return { status: 'invalid' };
+      }
+      const quotation = id === null ? insertQuotation.get(name.trim()) : renameQuotation.get(name.trim(), id);
+      return quotation ? { status: 'saved', quotation: { ...quotation } } : { status: 'missing' };
+    },
+    deleteQuotation(id) {
+      return Number.isSafeInteger(id) && id > 0 && removeQuotation.run(id).changes > 0;
+    },
+    listBrands() {
+      return listBrands.all().map((brand) => ({ ...brand }));
+    },
+    saveBrand(name, id, photo) {
+      if (typeof name !== 'string' || !name.trim() || !isPhoto(photo) ||
+        (id !== null && !Number.isSafeInteger(id)) || (id === 1 && name.trim() !== 'Generic')) {
+        return 'invalid';
+      }
+      if (id !== null && !brandById.get(id)) return 'missing';
+      const result = id === null ? addBrand.run(name.trim(), photo ?? null) :
+        updateBrand.run({ name: name.trim(), id, photo: photo ?? null, replacePhoto: photo === undefined ? 0 : 1 });
+      return result.changes ? 'saved' : 'duplicate';
+    },
+    deleteBrand(id) {
+      if (!Number.isSafeInteger(id) || id === 1) return 'invalid';
+      if (removeBrand.run(id).changes) return 'deleted';
+      return brandById.get(id) ? 'in-use' : 'missing';
+    },
+    listCategories() {
+      return listCategories.all().map((category) => ({ ...category }));
+    },
+    saveCategory(name, id) {
+      if (typeof name !== 'string' || !name.trim() || (id !== null && (!Number.isSafeInteger(id) || id === 1))) {
+        return 'invalid';
+      }
+      if (id !== null && !categoryById.get(id)) return 'missing';
+      const result = id === null ? addCategory.run(name.trim()) : updateCategory.run(name.trim(), id);
+      return result.changes ? 'saved' : 'duplicate';
+    },
+    deleteCategory(id) {
+      if (!Number.isSafeInteger(id) || id === 1) return 'invalid';
+      if (removeCategory.run(id).changes) return 'deleted';
+      return categoryById.get(id) ? 'in-use' : 'missing';
+    },
+    saveProduct(input, originalCode, expectedRevision) {
+      return transaction(() => {
+        if (originalCode !== null && expectedRevision !== undefined) {
+          const current = byCode.get(originalCode);
+          if (!current) return { status: 'missing' };
+          if (productRevision(current) !== expectedRevision) return { status: 'stale' };
+        }
+        return writeProduct(input, originalCode);
+      });
+    },
+    importProducts(rows) {
+      const { count, errors } = importRows(rows);
+      return { imported: count, errors };
+    },
+    updateProducts(filters, changes, expectedCount) {
+      const { brandId, categoryId } = filters ?? {};
+      if ((brandId === undefined && categoryId === undefined) ||
+        (brandId !== undefined && (!Number.isSafeInteger(brandId) || !brandById.get(brandId))) ||
+        (categoryId !== undefined && (!Number.isSafeInteger(categoryId) || !categoryById.get(categoryId))) ||
+        !Number.isSafeInteger(expectedCount) || expectedCount < 1 || !changes || typeof changes !== 'object') {
+        return { status: 'invalid' };
+      }
+
+      const columns = { offerEnabled: 'offer_enabled', offerEndsOn: 'offer_ends_on' };
+      const patch = Object.entries(changes);
+      if (!patch.length || patch.some(([field, value]) => !Object.hasOwn(columns, field) ||
+        (field === 'offerEnabled' ? typeof value !== 'boolean' : value !== null && !isCalendarDate(value)))) {
+        return { status: 'invalid' };
+      }
+      const values = Object.fromEntries(patch.map(([field, value]) => [field, field === 'offerEnabled' ? Number(value) : value]));
+
+      const clauses = [];
+      const targets = {};
+      if (brandId !== undefined) {
+        clauses.push('brand_id = :filterBrand');
+        targets.filterBrand = brandId;
+      }
+      if (categoryId !== undefined) {
+        clauses.push('category_id = :filterCategory');
+        targets.filterCategory = categoryId;
+      }
+      const where = clauses.join(' AND ');
+      return transaction(() => {
+        const { count } = db.prepare('SELECT COUNT(*) AS count FROM products WHERE ' + where).get(targets);
+        if (count !== expectedCount) return { status: 'stale' };
+        const eligible = values.offerEnabled === 1 ? where + ' AND offer_price_cents IS NOT NULL' : where;
+        const assignments = patch.map(([field]) => [columns[field], ':' + field]);
+        const set = assignments.map(([column, value]) => column + ' = ' + value).join(', ');
+        const differs = assignments.map(([column, value]) => column + ' IS NOT (' + value + ')').join(' OR ');
+        const result = db.prepare('UPDATE products SET ' + set + ' WHERE ' + eligible + ' AND (' + differs + ')')
+          .run({ ...targets, ...values });
+        return { status: 'saved', updated: result.changes };
+      });
+    },
+    find(code) {
+      const product = byCode.get(code) ?? byBarcode.get(code);
+      const matches = product ? [product] : byCaseInsensitiveCode.all(code, code, code);
+      if (matches.length !== 1) return null;
+      return { ...matches[0], revision: productRevision(matches[0]) };
+    },
+    assignBarcode(code, barcode) {
+      if (typeof code !== 'string' || typeof barcode !== 'string' || !code.trim() || !barcode.trim()) {
+        return { status: 'invalid' };
+      }
+      const value = barcode.trim();
+      return transaction(() => {
+        if (byCaseInsensitiveCode.all(value, value, value).some((row) => row.code !== code)) {
+          return { status: 'duplicate' };
+        }
+        const product = setProductBarcode.get(value, code);
+        return product ? { status: 'saved', product: { ...product } } : { status: 'unavailable' };
+      });
+    },
+    deleteProduct(code) {
+      return remove.run(code).changes > 0;
+    },
+    listProductPhotos(codes) {
+      if (!Array.isArray(codes) || codes.length > 100 || codes.some((code) => typeof code !== 'string')) return [];
+      return photosByCode.all(JSON.stringify(codes)).map(({ code, imageKey }) => ({ code, imageKey }));
+    },
+    listProducts() {
+      return list.all().map((product) => ({ ...product }));
+    },
+    close() {
+      db.close();
+    },
+  };
+}
+
+module.exports = { openCatalog };

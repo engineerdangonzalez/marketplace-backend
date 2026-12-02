@@ -1,0 +1,9 @@
+node_modules/
+*.sqlite*
+*.db
+*.db-*
+.env
+.env.*
+*.pem
+*.key
+*.pfx
