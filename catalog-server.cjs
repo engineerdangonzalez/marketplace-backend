@@ -79,8 +79,15 @@ if (require.main === module) {
   const { MARKET_DB_PATH: filename, MARKET_SERVER_TOKEN: token, MARKET_TLS_CERT: certPath, MARKET_TLS_KEY: keyPath } = process.env;
   const host = process.env.MARKET_BIND_HOST ?? '127.0.0.1';
   const port = Number(process.env.MARKET_PORT ?? 4180);
-  if (!filename || !path.isAbsolute(filename) || !statSync(filename, { throwIfNoEntry: false })?.isFile()) {
-    throw new Error('MARKET_DB_PATH debe apuntar al archivo products.sqlite existente.');
+  if (!filename || !path.isAbsolute(filename)) {
+    throw new Error('MARKET_DB_PATH debe ser una ruta absoluta.');
+  }
+  const database = statSync(filename, { throwIfNoEntry: false });
+  if (database ? !database.isFile() : process.env.MARKET_CREATE_DB !== '1') {
+    throw new Error('Usa un archivo SQLite existente o configura MARKET_CREATE_DB=1 para crear uno nuevo.');
+  }
+  if (!/^[a-f0-9]{64}$/i.test(token ?? '')) {
+    throw new Error('MARKET_SERVER_TOKEN debe contener 64 caracteres hexadecimales.');
   }
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('MARKET_PORT inválido.');
   if (Boolean(certPath) !== Boolean(keyPath)) throw new Error('Configura MARKET_TLS_CERT y MARKET_TLS_KEY juntos.');
