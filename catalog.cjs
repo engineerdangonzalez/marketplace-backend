@@ -251,11 +251,29 @@ function openCatalog(filename) {
         PRAGMA user_version = 17;
       `);
     }
+    if (version < 18) {
+      db.exec(`
+        CREATE TABLE business_info (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          name TEXT NOT NULL,
+          address TEXT NOT NULL,
+          phone TEXT NOT NULL,
+          email TEXT NOT NULL
+        ) STRICT;
+        PRAGMA user_version = 18;
+      `);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
     throw error;
   }
+
+  const getBusinessInfo = db.prepare('SELECT name, address, phone, email FROM business_info WHERE id = 1');
+  const saveBusinessInfo = db.prepare(`
+    INSERT INTO business_info (id, name, address, phone, email) VALUES (1, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET name = excluded.name, address = excluded.address, phone = excluded.phone, email = excluded.email
+  `);
 
   const listQuotations = db.prepare('SELECT id, name, created_at AS createdAt FROM quotations ORDER BY id DESC');
   const insertQuotation = db.prepare('INSERT INTO quotations (name) VALUES (?) RETURNING id, name, created_at AS createdAt');
@@ -474,6 +492,18 @@ function openCatalog(filename) {
   }
 
   return {
+    getBusinessInfo() {
+      return getBusinessInfo.get() ?? null;
+    },
+    saveBusinessInfo(input) {
+      const fields = ['name', 'address', 'phone', 'email'];
+      if (!input || fields.some((field) => typeof input[field] !== 'string')) return null;
+      const [name, address, phone, email] = fields.map((field) => input[field].trim());
+      if (!name || name.length > 120 || address.length > 300 || phone.length > 40 || email.length > 254 ||
+          (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) return null;
+      saveBusinessInfo.run(name, address, phone, email);
+      return { name, address, phone, email };
+    },
     suggestInternalCode(field = 'code') {
       const prefix = internalCodePrefixes.get(field);
       if (!prefix) return null;

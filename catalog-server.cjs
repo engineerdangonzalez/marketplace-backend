@@ -5,6 +5,7 @@ const { readFileSync, statSync } = require('node:fs');
 const path = require('node:path');
 const { openCatalog } = require('./catalog.cjs');
 const catalogOperations = [
+  'getBusinessInfo', 'saveBusinessInfo',
   'find', 'suggestInternalCode', 'saveProduct', 'assignBarcode', 'deleteProduct',
   'listQuotationItems', 'addQuotationItem', 'updateQuotationItem', 'deleteQuotationItem',
   'listQuotations', 'saveQuotation', 'deleteQuotation',
