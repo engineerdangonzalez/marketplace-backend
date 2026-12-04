@@ -1,34 +1,44 @@
 # Marketplace Backend
 
-Standalone HTTP API for the Marketplace desktop app. SQLite lives on the host. A desktop client must support shared-catalog mode to connect.
+HTTP API for the [Marketplace web app](https://github.com/engineerdangonzalez/marketplace). This service owns the SQLite catalog and applies schema migrations at startup.
 
-## Windows setup
+## Run locally on a new Windows computer
 
-
-The desktop app connects to this API even when both run on a single computer. All configured computers use the same SQLite catalog through the server. Scanner input and document parsing still run on each computer.
-
-1. On the host computer, close any older desktop build that still opens SQLite directly. Find its existing `products.sqlite` in the Electron data folder under `%APPDATA%` (typically `marketplace-lookup`). Back up the database while the app is closed. Keep the database on the host's local drive.
-2. On that host, run the following from the project folder using Node.js 24 or later. Use the actual path to the database. Keep the default bind address of `127.0.0.1` for one computer, or set `MARKET_BIND_HOST` to the host's private LAN IP for multiple computers. To start with an empty catalog, set `MARKET_CREATE_DB=1` and point `MARKET_DB_PATH` to a new file in an existing directory. Save the generated token in a password manager and reuse it on the host and client computers.
+1. Install Git and Node.js 24 or later. Open PowerShell and clone the backend.
 
    ```powershell
-   $env:MARKET_DB_PATH = Join-Path $env:APPDATA 'marketplace-lookup\products.sqlite'
-   $env:MARKET_SERVER_TOKEN = node -p "require('node:crypto').randomBytes(32).toString('hex')"
+   git clone https://github.com/engineerdangonzalez/marketplace-backend.git
+   Set-Location marketplace-backend
+   ```
+
+2. Generate a 64-character token once and save it privately.
+
+   ```powershell
+   node -p "require('node:crypto').randomBytes(32).toString('hex')"
+   ```
+
+3. Replace `YOUR_TOKEN` with the generated token and start the backend in that same PowerShell window. This repository has no npm dependencies to install.
+
+   ```powershell
+   $env:MARKET_SERVER_TOKEN = 'YOUR_TOKEN'
    npm.cmd start
    ```
 
-   The default port is 4180. For multiple computers, allow inbound TCP on that port only from the trusted store network in Windows Firewall. Keep the host and server running while staff use the app. For unattended operation, run the same command from a Windows startup task with the same environment settings. Back up the host database periodically while the server is stopped.
+   The backend listens on `http://127.0.0.1:4180`. Leave the window open. Press Ctrl+C to stop it. Reuse the saved token if you start it from a new window.
 
-3. From the project folder in the desktop app repository on each client computer, including the host if staff also use it, launch Electron with the server URL and the same token. Use the installed project and run `npm.cmd install` on that computer before the first launch.
+4. Follow the [Marketplace web setup](https://github.com/engineerdangonzalez/marketplace#run-locally-on-a-new-windows-computer) to start the frontend in a second window using the exact same token.
 
-   ```powershell
-   $env:MARKET_SERVER_URL = 'http://127.0.0.1:4180'
-   $env:MARKET_SERVER_TOKEN = '<token from the host>'
-   npm.cmd start
-   ```
+## Database location and backups
 
-   Replace the loopback URL with the host's private LAN URL on other computers. Plain HTTP is for an isolated, trusted store LAN. For HTTPS, set `MARKET_TLS_CERT` and `MARKET_TLS_KEY` on the host to PEM files and use an HTTPS URL matching the certificate on clients. Clients must trust the certificate. Keep the server off the public internet. Anyone with the shared token has catalog access, so give it only to authorized staff.
+On Windows, the default path is `%APPDATA%\marketplace-lookup\products.sqlite`. On other systems, it is `~/.marketplace/products.sqlite`. On startup, the backend creates missing directories and initializes an empty catalog if the database is missing. For an existing database, startup applies pending migrations and preserves the records.
 
-Searches read current data from the server. Use **Vista → Recargar** to refresh a catalog already open on another computer. Each saved product edit checks the revision that was loaded into the form. If another user saved a change first, reopen the editor before saving. If the server is unreachable, shared clients report an error and keep using the shared configuration.
+Set `MARKET_DB_PATH` to an absolute path to choose another file. In production, use persistent storage and back up the database while the server is stopped. To reuse a catalog from an older installation, close that installation and back up its database before starting this backend against it.
+
+New catalogs include the default brand and category, the preloaded Truper-group brands and categories, and the same unit choices in the web app (BOLSA, PIEZA, KILO, LITRO, CAJA, METRO). Products start empty.
+
+## Host for multiple browsers
+
+Run one backend and one web server for a shared catalog. Keep the backend on loopback when the web server runs on the same host. Follow the [web hosting setup](https://github.com/engineerdangonzalez/marketplace#host-for-multiple-browsers) to give browsers remote access. If the two services run on separate hosts, configure `MARKET_BIND_HOST`, `MARKET_SERVER_URL`, and firewall access for the web server. For HTTPS between the services, set `MARKET_TLS_CERT` and `MARKET_TLS_KEY` to PEM files on the backend host.
 
 ## API
 

@@ -263,6 +263,51 @@ function openCatalog(filename) {
         PRAGMA user_version = 18;
       `);
     }
+    if (version < 19) {
+      if (!db.prepare('SELECT 1 FROM brands WHERE id <> 1 LIMIT 1').get()) {
+        db.exec(`
+          INSERT INTO brands (name) VALUES
+            ('Truper'), ('Pretul'), ('Foset'), ('Volteck'), ('Fiero'), ('Hermex'), ('Klintek');
+        `);
+      }
+      if (!db.prepare('SELECT 1 FROM categories WHERE id <> 1 LIMIT 1').get()) {
+        db.exec(`
+          INSERT INTO categories (name) VALUES
+            ('Accesorios para auto'),
+            ('Adhesivos, cintas y selladores'),
+            ('Almacenamiento y organización'),
+            ('Artículos de limpieza'),
+            ('Artículos promocionales'),
+            ('Bombas para agua'),
+            ('Cerrajería'),
+            ('Construcción y albañilería'),
+            ('Cuerdas, cadenas y sujeción'),
+            ('Electricidad'),
+            ('Ferretería y herrajes'),
+            ('Herramientas eléctricas e inalámbricas'),
+            ('Herramientas manuales'),
+            ('Herramientas neumáticas y compresores'),
+            ('Iluminación'),
+            ('Jardinería y agricultura'),
+            ('Medición y nivelación'),
+            ('Pintura'),
+            ('Plomería'),
+            ('Seguridad industrial'),
+            ('Soldadura'),
+            ('Tornillería y fijación');
+        `);
+      }
+      db.exec('PRAGMA user_version = 19');
+    }
+    if (version < 20) {
+      db.exec(`
+        ALTER TABLE products ADD COLUMN unit_next TEXT CHECK (unit_next IN ('bolsa', 'pieza', 'kilo', 'litro', 'caja', 'metro'));
+        UPDATE products SET unit_next = unit;
+        ALTER TABLE products DROP COLUMN unit;
+        ALTER TABLE products RENAME COLUMN unit_next TO unit;
+        PRAGMA user_version = 20;
+      `);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -441,7 +486,7 @@ function openCatalog(filename) {
     const barcodeFormat = barcode === null ? null : (input.barcodeFormat === undefined ? existing?.barcodeFormat ?? null : input.barcodeFormat);
     const size = input.size === undefined ? existing?.size ?? null : input.size?.trim() || null;
     const unit = input.unit === undefined ? existing?.unit ?? null : input.unit;
-    if (unit !== null && !['bolsa', 'pieza', 'kilo', 'litro'].includes(unit)) return { status: 'invalid-unit' };
+    if (unit !== null && !['bolsa', 'pieza', 'kilo', 'litro', 'caja', 'metro'].includes(unit)) return { status: 'invalid-unit' };
     const content = input.content === undefined ? existing?.content ?? null : input.content?.trim() || null;
     const values = {
       ...fields, unit, content, stock: input.stock ?? existing?.stock ?? 0, itemCodeMissing: Number(itemCodeMissing), barcode, brandId, categoryId, secondaryCode, description, barcodeFormat, size, imageKey,
@@ -457,23 +502,49 @@ function openCatalog(filename) {
     if (!Array.isArray(rows) || rows.length === 0) throw Error('Selecciona al menos una fila de productos.');
     return transaction(() => {
       const errors = [];
+      let imported = 0;
+      let updated = 0;
       const resolveBrand = importGroupResolver(listBrands.all(), 'generica');
       const resolveCategory = importGroupResolver(listCategories.all(), 'sin categoria');
       for (const row of rows) {
         const input = row?.product;
-        const brandId = row?.brandName === undefined ? input?.brandId : resolveBrand(row.brandName);
-        const categoryId = row?.categoryName === undefined ? input?.categoryId : resolveCategory(row.categoryName);
+        const code = typeof input?.code === 'string' ? input.code.trim() : '';
+        const barcode = typeof input?.barcode === 'string' ? input.barcode.trim() : '';
+        const byItemCode = code ? byCode.get(code) : null;
+        const codeMatch = byItemCode?.itemCode ? byItemCode : null;
+        const barcodeMatch = barcode ? byBarcode.get(barcode) : null;
+        if (barcodeMatch && (codeMatch ? codeMatch.code !== barcodeMatch.code : code && barcodeMatch.itemCode)) {
+          errors.push({ row: row.number, message: 'El código de producto y el código de barras no corresponden al mismo producto.' });
+          continue;
+        }
+        const existing = codeMatch ?? barcodeMatch;
+        const groupValue = (value) => value === undefined ||
+          (existing && typeof value === 'string' && !value.trim());
+        const brandId = groupValue(row?.brandName) ? input?.brandId : (resolveBrand(row.brandName) ?? (existing ? null : 1));
+        const categoryId = groupValue(row?.categoryName) ? input?.categoryId : (resolveCategory(row.categoryName) ?? (existing ? null : 1));
         if (brandId === null || categoryId === null) {
           const [label, name] = brandId === null ? ['marca', row.brandName] : ['categoría', row.categoryName];
           errors.push({ row: row.number, message: `No se pudo identificar la ${label} «${name}». Revisa el nombre en el catálogo.` });
           continue;
         }
 
-        const result = writeProduct(input && { ...input, brandId, categoryId }, null, true);
-        if (result.status === 'saved') continue;
+        let values = input && { ...input, brandId, categoryId };
+        if (existing && values && typeof input.name === 'string' && typeof input.code === 'string') {
+          values = Object.fromEntries(Object.entries(values).filter(([, value]) =>
+            value != null && (typeof value !== 'string' || value.trim())));
+          values.code = code || existing.itemCode || '';
+          values.name = input.name.trim() || existing.name;
+          if (barcode && barcode !== existing.barcode && values.barcodeFormat === undefined) values.barcodeFormat = null;
+        }
+        const result = writeProduct(values, existing?.code ?? null, true);
+        if (result.status === 'saved') {
+          if (existing) updated++;
+          else imported++;
+          continue;
+        }
 
         let message = 'Revisa los datos del producto y sus precios.';
-        if (result.status === 'invalid-unit') message = 'Selecciona bolsa, pieza, kilo o litro como unidad.';
+        if (result.status === 'invalid-unit') message = 'Selecciona una unidad válida: bolsa, pieza, kilo, litro, caja o metro.';
         if (result.status === 'invalid-stock') message = 'El stock debe ser un número entero mayor o igual a cero.';
         if (result.status === 'invalid-brand') message = 'La marca seleccionada no está disponible.';
         if (result.status === 'invalid-category') message = 'La categoría seleccionada no está disponible.';
@@ -487,7 +558,7 @@ function openCatalog(filename) {
         }
         errors.push({ row: row?.number, message });
       }
-      return { count: errors.length ? 0 : rows.length, errors };
+      return { imported: errors.length ? 0 : imported, updated: errors.length ? 0 : updated, errors };
     }, (result) => result.errors.length > 0);
   }
 
@@ -586,8 +657,7 @@ function openCatalog(filename) {
       });
     },
     importProducts(rows) {
-      const { count, errors } = importRows(rows);
-      return { imported: count, errors };
+      return importRows(rows);
     },
     updateProducts(filters, changes, expectedCount) {
       const { brandId, categoryId } = filters ?? {};

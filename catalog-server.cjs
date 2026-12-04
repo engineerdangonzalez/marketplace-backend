@@ -1,8 +1,9 @@
 const { createServer } = require('node:http');
 const https = require('node:https');
 const { timingSafeEqual } = require('node:crypto');
-const { readFileSync, statSync } = require('node:fs');
+const { mkdirSync, readFileSync, statSync } = require('node:fs');
 const path = require('node:path');
+const { homedir } = require('node:os');
 const { openCatalog } = require('./catalog.cjs');
 const catalogOperations = [
   'getBusinessInfo', 'saveBusinessInfo',
@@ -77,15 +78,19 @@ function createCatalogServer(catalog, token, tls) {
 }
 
 if (require.main === module) {
-  const { MARKET_DB_PATH: filename, MARKET_SERVER_TOKEN: token, MARKET_TLS_CERT: certPath, MARKET_TLS_KEY: keyPath } = process.env;
+  const { MARKET_DB_PATH, MARKET_SERVER_TOKEN: token, MARKET_TLS_CERT: certPath, MARKET_TLS_KEY: keyPath } = process.env;
+  const dataDir = process.platform === 'win32' && process.env.APPDATA
+    ? path.join(process.env.APPDATA, 'marketplace-lookup')
+    : path.join(homedir(), '.marketplace');
+  const filename = MARKET_DB_PATH ?? path.join(dataDir, 'products.sqlite');
   const host = process.env.MARKET_BIND_HOST ?? '127.0.0.1';
   const port = Number(process.env.MARKET_PORT ?? 4180);
   if (!filename || !path.isAbsolute(filename)) {
     throw new Error('MARKET_DB_PATH debe ser una ruta absoluta.');
   }
   const database = statSync(filename, { throwIfNoEntry: false });
-  if (database ? !database.isFile() : process.env.MARKET_CREATE_DB !== '1') {
-    throw new Error('Usa un archivo SQLite existente o configura MARKET_CREATE_DB=1 para crear uno nuevo.');
+  if (database && !database.isFile()) {
+    throw new Error('MARKET_DB_PATH debe apuntar a un archivo SQLite.');
   }
   if (!/^[a-f0-9]{64}$/i.test(token ?? '')) {
     throw new Error('MARKET_SERVER_TOKEN debe contener 64 caracteres hexadecimales.');
@@ -93,6 +98,7 @@ if (require.main === module) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('MARKET_PORT inválido.');
   if (Boolean(certPath) !== Boolean(keyPath)) throw new Error('Configura MARKET_TLS_CERT y MARKET_TLS_KEY juntos.');
   const tls = certPath && { cert: readFileSync(certPath), key: readFileSync(keyPath) };
+  mkdirSync(path.dirname(filename), { recursive: true });
   const catalog = openCatalog(filename);
   const server = createCatalogServer(catalog, token, tls);
   server.on('error', (error) => { console.error(error.message); process.exitCode = 1; catalog.close(); });
