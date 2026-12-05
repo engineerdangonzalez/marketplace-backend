@@ -32,7 +32,7 @@ function isPhoto(value) {
   );
 }
 
-function importGroupResolver(entries, defaultAlias) {
+function importGroupResolver(entries, defaultAlias, create) {
   const exact = new Map();
   const normalized = new Map();
   const normalize = (name) => name.normalize('NFD').replace(/\p{M}/gu, '').replace(/\s+/g, ' ');
@@ -45,10 +45,18 @@ function importGroupResolver(entries, defaultAlias) {
 
   return (value) => {
     if (typeof value !== 'string') return null;
-    const key = value.trim().toLowerCase();
-    if (!key) return 1;
+    const name = value.trim();
+    if (!name) return 1;
+    const key = name.toLowerCase();
     const folded = normalize(key);
-    return exact.get(key) ?? (folded === defaultAlias ? 1 : normalized.get(folded)) ?? null;
+    if (exact.has(key)) return exact.get(key);
+    if (folded === defaultAlias) return 1;
+    if (normalized.has(folded)) return normalized.get(folded);
+
+    const id = create(name);
+    exact.set(key, id);
+    normalized.set(folded, id);
+    return id;
   };
 }
 
@@ -561,8 +569,8 @@ function openCatalog(filename) {
       const errors = [];
       let imported = 0;
       let updated = 0;
-      const resolveBrand = importGroupResolver(listBrands.all(), 'generica');
-      const resolveCategory = importGroupResolver(listCategories.all(), 'sin categoria');
+      const resolveBrand = importGroupResolver(listBrands.all(), 'generica', (name) => addBrand.run(name, null).lastInsertRowid);
+      const resolveCategory = importGroupResolver(listCategories.all(), 'sin categoria', (name) => addCategory.run(name).lastInsertRowid);
       for (const row of rows) {
         const input = row?.product;
         const code = typeof input?.code === 'string' ? input.code.trim() : '';
@@ -577,20 +585,22 @@ function openCatalog(filename) {
         const existing = codeMatch ?? barcodeMatch;
         const groupValue = (value) => value === undefined ||
           (existing && typeof value === 'string' && !value.trim());
-        const brandId = groupValue(row?.brandName) ? input?.brandId : (resolveBrand(row.brandName) ?? (existing ? null : 1));
-        const categoryId = groupValue(row?.categoryName) ? input?.categoryId : (resolveCategory(row.categoryName) ?? (existing ? null : 1));
+        const brandId = groupValue(row?.brandName) ? input?.brandId : resolveBrand(row.brandName);
+        const categoryId = groupValue(row?.categoryName) ? input?.categoryId : resolveCategory(row.categoryName);
         if (brandId === null || categoryId === null) {
           const [label, name] = brandId === null ? ['marca', row.brandName] : ['categoría', row.categoryName];
           errors.push({ row: row.number, message: `No se pudo identificar la ${label} «${name}». Revisa el nombre en el catálogo.` });
           continue;
         }
 
-        let values = input && { ...input, brandId, categoryId };
-        if (existing && values && typeof input.name === 'string' && typeof input.code === 'string') {
+        const validInput = input && typeof input === 'object' && !Array.isArray(input) &&
+          productFields.every((field) => input[field] === undefined || typeof input[field] === 'string');
+        let values = validInput ? { ...input, code, name: input.name?.trim() ?? '', brandId, categoryId } : null;
+        if (existing && values) {
           values = Object.fromEntries(Object.entries(values).filter(([, value]) =>
             value != null && (typeof value !== 'string' || value.trim())));
           values.code = code || existing.itemCode || '';
-          values.name = input.name.trim() || existing.name;
+          values.name = input.name?.trim() || existing.name;
           if (barcode && barcode !== existing.barcode && values.barcodeFormat === undefined) values.barcodeFormat = null;
         }
         const result = writeProduct(values, existing?.code ?? null, true);
