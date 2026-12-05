@@ -7,6 +7,7 @@ const { homedir } = require('node:os');
 const { openCatalog } = require('./catalog.cjs');
 const catalogOperations = [
   'getBusinessInfo', 'saveBusinessInfo',
+  'listBulkProducts', 'findBulkProductByBarcode', 'createBulkProduct', 'updateBulkProduct', 'deleteBulkProduct',
   'find', 'suggestInternalCode', 'saveProduct', 'assignBarcode', 'deleteProduct',
   'listQuotationItems', 'addQuotationItem', 'updateQuotationItem', 'deleteQuotationItem',
   'listQuotations', 'saveQuotation', 'deleteQuotation',

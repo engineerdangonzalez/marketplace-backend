@@ -4,6 +4,8 @@ HTTP API for the [Marketplace web app](https://github.com/engineerdangonzalez/ma
 
 ## Run locally on a new Windows computer
 
+If both repositories are on the same computer, run `npm.cmd run start:local` from the Marketplace web app folder. The [local launcher](https://github.com/engineerdangonzalez/marketplace#start-both-projects-with-one-command) generates a token and starts both servers. Use the steps below to run the backend separately.
+
 1. Install Git and Node.js 24 or later. Open PowerShell and clone the backend.
 
    ```powershell

@@ -11,6 +11,14 @@ function isPrice(value) {
   return Number.isSafeInteger(value) && value >= 0;
 }
 
+function validBulkProduct(input) {
+  return input && typeof input.productCode === 'string' &&
+    ['bolsa', 'pieza', 'kilo', 'litro', 'caja', 'metro'].includes(input.unit) &&
+    isPrice(input.unitPriceCents) && (input.granelName === undefined ||
+      (typeof input.granelName === 'string' && input.granelName.trim().length <= 160)) &&
+    (input.barcode === undefined || (typeof input.barcode === 'string' && input.barcode.trim().length <= 128));
+}
+
 function isCalendarDate(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const date = new Date(value + 'T00:00:00Z');
@@ -308,6 +316,28 @@ function openCatalog(filename) {
         PRAGMA user_version = 20;
       `);
     }
+    if (version < 21) {
+      db.exec(`
+        CREATE TABLE bulk_product_variants (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          product_code TEXT NOT NULL REFERENCES products(code) ON UPDATE CASCADE ON DELETE CASCADE,
+          unit TEXT NOT NULL CHECK (unit IN ('bolsa', 'pieza', 'kilo', 'litro', 'caja', 'metro')),
+          unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents BETWEEN 0 AND 9007199254740991)
+        ) STRICT;
+        CREATE INDEX bulk_product_variants_product ON bulk_product_variants (product_code);
+        PRAGMA user_version = 21;
+      `);
+    }
+    if (version < 22) {
+      db.exec('ALTER TABLE bulk_product_variants ADD COLUMN granel_name TEXT; PRAGMA user_version = 22;');
+    }
+    if (version < 23) {
+      db.exec(`
+        ALTER TABLE bulk_product_variants ADD COLUMN barcode TEXT;
+        CREATE UNIQUE INDEX bulk_product_variants_barcode ON bulk_product_variants (barcode COLLATE NOCASE);
+        PRAGMA user_version = 23;
+      `);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -319,6 +349,31 @@ function openCatalog(filename) {
     INSERT INTO business_info (id, name, address, phone, email) VALUES (1, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET name = excluded.name, address = excluded.address, phone = excluded.phone, email = excluded.email
   `);
+
+  const bulkProductColumns = `
+    SELECT v.id, v.product_code AS productCode,
+      CASE WHEN p.item_code_missing = 0 THEN p.code END AS itemCode, p.name,
+      v.unit, v.unit_price_cents AS unitPriceCents, v.granel_name AS granelName, v.barcode
+    FROM bulk_product_variants v JOIN products p ON p.code = v.product_code
+  `;
+  const listBulkProducts = db.prepare(bulkProductColumns + ' ORDER BY v.id DESC');
+  const listBulkProductsForCode = db.prepare(bulkProductColumns + ' WHERE v.product_code = ? ORDER BY v.id DESC');
+  const findBulkProductByBarcode = db.prepare(bulkProductColumns + ' WHERE v.barcode COLLATE NOCASE = ?');
+  const getBulkProduct = db.prepare(bulkProductColumns + ' WHERE v.id = ?');
+  const insertBulkProduct = db.prepare(`
+    INSERT INTO bulk_product_variants (product_code, unit, unit_price_cents, granel_name, barcode)
+    SELECT code, ?, ?, ?, ? FROM products WHERE code = ? RETURNING id
+  `);
+
+  const updateBulkProduct = db.prepare(`
+    UPDATE bulk_product_variants SET product_code = :productCode, unit = :unit, unit_price_cents = :unitPriceCents,
+      granel_name = CASE WHEN :setGranelName THEN :granelName ELSE granel_name END,
+      barcode = CASE WHEN :setBarcode THEN :barcode ELSE barcode END
+    WHERE id = :id AND EXISTS (SELECT 1 FROM products WHERE code = :productCode)
+    RETURNING id
+  `);
+  const bulkBarcodeOwner = db.prepare('SELECT id FROM bulk_product_variants WHERE barcode COLLATE NOCASE = ?');
+  const removeBulkProduct = db.prepare('DELETE FROM bulk_product_variants WHERE id = ?');
 
   const listQuotations = db.prepare('SELECT id, name, created_at AS createdAt FROM quotations ORDER BY id DESC');
   const insertQuotation = db.prepare('INSERT INTO quotations (name) VALUES (?) RETURNING id, name, created_at AS createdAt');
@@ -342,6 +397,7 @@ function openCatalog(filename) {
   const columns = `${summaryColumns}, image_key AS imageKey`;
   const byCode = db.prepare(`SELECT ${columns} FROM products WHERE code = ?`);
   const secondaryCodeUsedByOther = db.prepare('SELECT 1 FROM products WHERE secondary_code COLLATE NOCASE = ? AND code IS NOT ? LIMIT 1');
+  const byBarcodeInsensitive = db.prepare('SELECT 1 FROM products WHERE barcode COLLATE NOCASE = ? AND code IS NOT ? LIMIT 1');
   const byBarcode = db.prepare(`SELECT ${columns} FROM products WHERE barcode = ?`);
   const internalCodePrefixes = new Map([
     ['code', 'INT'],
@@ -408,6 +464,7 @@ function openCatalog(filename) {
   `);
 
   function identifierTaken(value, originalCode, includeSecondary = true) {
+    if (bulkBarcodeOwner.get(value)) return true;
     const codeMatch = byCode.get(value);
     const barcodeMatch = byBarcode.get(value);
     return [codeMatch, barcodeMatch].some((match) => match && match.code !== originalCode) ||
@@ -473,7 +530,7 @@ function openCatalog(filename) {
     const secondaryCodeTaken = secondaryCode !== null && identifierTaken(secondaryCode, originalCode, false);
     const codeTaken = identifierTaken(fields.code, originalCode);
     const barcode = input.barcode === undefined ? existing?.barcode ?? null : input.barcode?.trim() || null;
-    const barcodeTaken = barcode !== null && identifierTaken(barcode, originalCode);
+    const barcodeTaken = barcode !== null && (identifierTaken(barcode, originalCode) || !!byBarcodeInsensitive.get(barcode, originalCode));
     if (codeTaken || barcodeTaken || secondaryCodeTaken) {
       return { status: 'duplicate', codeTaken, barcodeTaken, secondaryCodeTaken };
     }
@@ -575,13 +632,53 @@ function openCatalog(filename) {
       saveBusinessInfo.run(name, address, phone, email);
       return { name, address, phone, email };
     },
+    listBulkProducts(productCode) {
+      if (productCode === undefined) return listBulkProducts.all();
+      return typeof productCode === 'string' ? listBulkProductsForCode.all(productCode) : [];
+    },
+    findBulkProductByBarcode(barcode) {
+      return typeof barcode === 'string' && barcode.trim() ? findBulkProductByBarcode.get(barcode.trim()) ?? null : null;
+    },
+    createBulkProduct(input) {
+      if (!validBulkProduct(input)) return { status: 'invalid' };
+      return transaction(() => {
+        const barcode = input.barcode?.trim() || null;
+        if (barcode && (bulkBarcodeOwner.get(barcode) || byCaseInsensitiveCode.get(barcode, barcode, barcode))) {
+          return { status: 'duplicate' };
+        }
+        const inserted = insertBulkProduct.get(input.unit, input.unitPriceCents, input.granelName?.trim() || null, barcode, input.productCode);
+        return inserted ? { status: 'saved', product: getBulkProduct.get(inserted.id) } : { status: 'missing' };
+      });
+    },
+    updateBulkProduct(id, input) {
+      if (!Number.isSafeInteger(id) || id < 1 || !validBulkProduct(input)) return { status: 'invalid' };
+      const { productCode, unit, unitPriceCents } = input;
+      return transaction(() => {
+        const barcode = input.barcode?.trim() || null;
+        if (barcode) {
+          const owner = bulkBarcodeOwner.get(barcode);
+          if ((owner && owner.id !== id) || byCaseInsensitiveCode.get(barcode, barcode, barcode)) {
+            return { status: 'duplicate' };
+          }
+        }
+        const updated = updateBulkProduct.get({
+          id, productCode, unit, unitPriceCents,
+          setGranelName: Number(input.granelName !== undefined), granelName: input.granelName?.trim() || null,
+          setBarcode: Number(input.barcode !== undefined), barcode,
+        });
+        return updated ? { status: 'saved', product: getBulkProduct.get(id) } : { status: 'missing' };
+      });
+    },
+    deleteBulkProduct(id) {
+      return Number.isSafeInteger(id) && id > 0 && removeBulkProduct.run(id).changes > 0;
+    },
     suggestInternalCode(field = 'code') {
       const prefix = internalCodePrefixes.get(field);
       if (!prefix) return null;
       for (let attempt = 0; attempt < 32; attempt++) {
         const digits = String(randomInt(1_000_000_000)).padStart(9, '0');
         const code = prefix + '-' + digits;
-        if (!byCaseInsensitiveCode.get(code, code, code)) return code;
+        if (!byCaseInsensitiveCode.get(code, code, code) && !bulkBarcodeOwner.get(code)) return code;
       }
       return null;
     },
@@ -711,7 +808,7 @@ function openCatalog(filename) {
       }
       const value = barcode.trim();
       return transaction(() => {
-        if (byCaseInsensitiveCode.all(value, value, value).some((row) => row.code !== code)) {
+        if (bulkBarcodeOwner.get(value) || byCaseInsensitiveCode.all(value, value, value).some((row) => row.code !== code)) {
           return { status: 'duplicate' };
         }
         const product = setProductBarcode.get(value, code);
