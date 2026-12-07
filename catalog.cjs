@@ -438,6 +438,19 @@ function openCatalog(filename) {
     if (!db.prepare('PRAGMA table_info(quotation_items)').all().some(({ name }) => name === 'manual_cost_cents')) {
       db.exec('ALTER TABLE quotation_items ADD COLUMN manual_cost_cents INTEGER CHECK (manual_cost_cents BETWEEN 0 AND 9007199254740991)');
     }
+    if (version < 24) {
+      db.exec(`
+        CREATE TABLE sales (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          request_id TEXT NOT NULL UNIQUE,
+          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+          total_cents INTEGER NOT NULL CHECK (total_cents >= 0),
+          item_count INTEGER NOT NULL CHECK (item_count > 0),
+          items_json TEXT NOT NULL
+        ) STRICT;
+        PRAGMA user_version = 24;
+      `);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -495,6 +508,16 @@ function openCatalog(filename) {
   const updateSupplierProduct = db.prepare(
     'UPDATE supplier_products SET purchase_price_cents = ? WHERE supplier_id = ? AND product_id = ?');
   const deleteSupplierProduct = db.prepare('DELETE FROM supplier_products WHERE supplier_id = ? AND product_id = ?');
+  const listSales = db.prepare(`
+    SELECT id, created_at AS createdAt, total_cents AS totalCents, item_count AS itemCount
+    FROM sales ORDER BY id DESC
+  `);
+  const insertSale = db.prepare(`
+    INSERT INTO sales (request_id, total_cents, item_count, items_json) VALUES (?, ?, ?, ?)
+    ON CONFLICT(request_id) DO NOTHING
+  `);
+  const getSaleByRequest = db.prepare('SELECT id, items_json AS itemsJson FROM sales WHERE request_id = ?');
+
   const listSuppliers = db.prepare('SELECT id, name FROM suppliers ORDER BY name COLLATE NOCASE, id');
   const insertSupplier = db.prepare('INSERT INTO suppliers (name) VALUES (?) RETURNING id, name');
   const updateSupplier = db.prepare('UPDATE suppliers SET name = ? WHERE id = ? RETURNING id, name');
@@ -979,6 +1002,35 @@ function openCatalog(filename) {
     },
     deleteSupplier(id) {
       return Number.isSafeInteger(id) && id > 0 && removeSupplier.run(id).changes > 0;
+    },
+    listSales() {
+      return listSales.all();
+    },
+    recordSale(requestId, items) {
+      if (typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/.test(requestId) ||
+          !Array.isArray(items) || !items.length) return { status: 'invalid' };
+
+      let totalCents = 0;
+      const lines = [];
+      for (const item of items) {
+        if (!item || typeof item.name !== 'string' ||
+            (item.code != null && typeof item.code !== 'string') ||
+            (item.unit != null && !['bolsa', 'pieza', 'kilo', 'litro', 'caja', 'metro'].includes(item.unit)) ||
+            !Number.isFinite(item.quantity) || item.quantity <= 0 ||
+            !Number.isSafeInteger(item.cents) || item.cents < 0 ||
+            !Number.isSafeInteger(item.totalCents) || item.totalCents !== Math.round(item.quantity * item.cents)) {
+          return { status: 'invalid' };
+        }
+        const { name, code, unit, quantity, cents, totalCents: lineTotal } = item;
+        lines.push({ name, code: code ?? null, unit: unit ?? null, quantity, cents, totalCents: lineTotal });
+        totalCents += lineTotal;
+      }
+      if (!Number.isSafeInteger(totalCents)) return { status: 'invalid' };
+
+      const itemsJson = JSON.stringify(lines);
+      insertSale.run(requestId, totalCents, lines.length, itemsJson);
+      const sale = getSaleByRequest.get(requestId);
+      return sale.itemsJson === itemsJson ? { status: 'saved', id: sale.id } : { status: 'invalid' };
     },
     listQuotations() {
       return listQuotations.all().map((quotation) => ({ ...quotation }));
