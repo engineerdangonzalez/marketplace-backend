@@ -389,7 +389,7 @@ function openCatalog(filename) {
   const removeQuotation = db.prepare('DELETE FROM quotations WHERE id = ?');
   const quotationExists = db.prepare('SELECT 1 FROM quotations WHERE id = ?');
   const listQuotationItems = db.prepare(`
-    SELECT id, item_code AS itemCode, product_name AS name, unit, quantity
+    SELECT id, product_code AS productCode, item_code AS itemCode, product_name AS name, unit, quantity
     FROM quotation_items WHERE quotation_id = ? ORDER BY id
   `);
   const addQuotationItem = db.prepare(`
