@@ -385,12 +385,6 @@ function openCatalog(filename) {
 
   const listQuotations = db.prepare('SELECT id, name, created_at AS createdAt FROM quotations ORDER BY id DESC');
   const insertQuotation = db.prepare('INSERT INTO quotations (name) VALUES (?) RETURNING id, name, created_at AS createdAt');
-  const getQuotationName = db.prepare('SELECT name FROM quotations WHERE id = ?');
-  const copyQuotationItems = db.prepare(`
-    INSERT INTO quotation_items (quotation_id, product_code, item_code, product_name, unit, quantity)
-    SELECT ?, product_code, item_code, product_name, unit, quantity
-    FROM quotation_items WHERE quotation_id = ? ORDER BY id
-  `);
   const renameQuotation = db.prepare('UPDATE quotations SET name = ? WHERE id = ? RETURNING id, name, created_at AS createdAt');
   const removeQuotation = db.prepare('DELETE FROM quotations WHERE id = ?');
   const quotationExists = db.prepare('SELECT 1 FROM quotations WHERE id = ?');
@@ -741,16 +735,6 @@ function openCatalog(filename) {
       }
       const quotation = id === null ? insertQuotation.get(name.trim()) : renameQuotation.get(name.trim(), id);
       return quotation ? { status: 'saved', quotation: { ...quotation } } : { status: 'missing' };
-    },
-    duplicateQuotation(id) {
-      if (!Number.isSafeInteger(id) || id < 1) return { status: 'invalid' };
-      return transaction(() => {
-        const source = getQuotationName.get(id);
-        if (!source) return { status: 'missing' };
-        const quotation = insertQuotation.get('Copia de ' + source.name);
-        copyQuotationItems.run(quotation.id, id);
-        return { status: 'saved', quotation: { ...quotation } };
-      });
     },
     deleteQuotation(id) {
       return Number.isSafeInteger(id) && id > 0 && removeQuotation.run(id).changes > 0;
