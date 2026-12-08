@@ -451,6 +451,12 @@ function openCatalog(filename) {
         PRAGMA user_version = 24;
       `);
     }
+    if (version < 25) {
+      db.exec('ALTER TABLE sales ADD COLUMN ticket_business_json TEXT; PRAGMA user_version = 25;');
+    }
+    if (version < 26) {
+      db.exec('ALTER TABLE sales ADD COLUMN ticket_pdf_base64 TEXT; PRAGMA user_version = 26;');
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -513,8 +519,12 @@ function openCatalog(filename) {
     FROM sales ORDER BY id DESC
   `);
   const insertSale = db.prepare(`
-    INSERT INTO sales (request_id, total_cents, item_count, items_json) VALUES (?, ?, ?, ?)
+    INSERT INTO sales (request_id, total_cents, item_count, items_json, ticket_business_json, ticket_pdf_base64) VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(request_id) DO NOTHING
+  `);
+  const getSaleTicket = db.prepare(`
+    SELECT id, created_at AS createdAt, items_json AS itemsJson, ticket_business_json AS businessJson, ticket_pdf_base64 AS pdfBase64
+    FROM sales WHERE id = ?
   `);
   const getSaleByRequest = db.prepare('SELECT id, items_json AS itemsJson FROM sales WHERE request_id = ?');
 
@@ -1006,7 +1016,20 @@ function openCatalog(filename) {
     listSales() {
       return listSales.all();
     },
-    recordSale(requestId, items) {
+    getSaleTicket(id) {
+      if (!Number.isSafeInteger(id) || id < 1) return null;
+      const sale = getSaleTicket.get(id);
+      if (!sale) return null;
+      return {
+        id: sale.id, pdfBase64: sale.pdfBase64, createdAt: sale.createdAt, items: JSON.parse(sale.itemsJson),
+        business: sale.businessJson === null ? (getBusinessInfo.get() ?? null) : JSON.parse(sale.businessJson),
+      };
+    },
+    recordSale(requestId, items, pdfBase64 = null) {
+      if (pdfBase64 !== null && (typeof pdfBase64 !== 'string' || pdfBase64.length % 4 !== 0 ||
+          !pdfBase64.startsWith('JVBERi0') || !/^[A-Za-z0-9+/]+={0,2}$/.test(pdfBase64))) {
+        return { status: 'invalid' };
+      }
       if (typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/.test(requestId) ||
           !Array.isArray(items) || !items.length) return { status: 'invalid' };
 
@@ -1028,7 +1051,7 @@ function openCatalog(filename) {
       if (!Number.isSafeInteger(totalCents)) return { status: 'invalid' };
 
       const itemsJson = JSON.stringify(lines);
-      insertSale.run(requestId, totalCents, lines.length, itemsJson);
+      insertSale.run(requestId, totalCents, lines.length, itemsJson, JSON.stringify(getBusinessInfo.get() ?? null), pdfBase64);
       const sale = getSaleByRequest.get(requestId);
       return sale.itemsJson === itemsJson ? { status: 'saved', id: sale.id } : { status: 'invalid' };
     },
