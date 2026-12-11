@@ -346,6 +346,15 @@ function openCatalog(filename) {
         PRAGMA user_version = 23;
       `);
     }
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS suppliers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL CHECK (length(trim(name)) > 0)
+      ) STRICT;
+    `);
+    if (!db.prepare('PRAGMA table_info(quotations)').all().some(({ name }) => name === 'supplier_id')) {
+      db.exec('ALTER TABLE quotations ADD COLUMN supplier_id INTEGER REFERENCES suppliers(id) ON DELETE SET NULL');
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -383,9 +392,23 @@ function openCatalog(filename) {
   const bulkBarcodeOwner = db.prepare('SELECT id FROM bulk_product_variants WHERE barcode COLLATE NOCASE = ?');
   const removeBulkProduct = db.prepare('DELETE FROM bulk_product_variants WHERE id = ?');
 
-  const listQuotations = db.prepare('SELECT id, name, created_at AS createdAt FROM quotations ORDER BY id DESC');
-  const insertQuotation = db.prepare('INSERT INTO quotations (name) VALUES (?) RETURNING id, name, created_at AS createdAt');
-  const renameQuotation = db.prepare('UPDATE quotations SET name = ? WHERE id = ? RETURNING id, name, created_at AS createdAt');
+  const listSuppliers = db.prepare('SELECT id, name FROM suppliers ORDER BY name COLLATE NOCASE, id');
+  const insertSupplier = db.prepare('INSERT INTO suppliers (name) VALUES (?) RETURNING id, name');
+  const updateSupplier = db.prepare('UPDATE suppliers SET name = ? WHERE id = ? RETURNING id, name');
+  const removeSupplier = db.prepare('DELETE FROM suppliers WHERE id = ?');
+
+  const quotationWithSupplier = `
+    SELECT q.id, q.name, q.created_at AS createdAt, q.supplier_id AS supplierId, s.name AS supplierName
+    FROM quotations q LEFT JOIN suppliers s ON s.id = q.supplier_id
+  `;
+  const listQuotations = db.prepare(quotationWithSupplier + ' ORDER BY q.id DESC');
+  const getQuotation = db.prepare(quotationWithSupplier + ' WHERE q.id = ?');
+  const getSupplier = db.prepare('SELECT id FROM suppliers WHERE id = ?');
+  const insertQuotation = db.prepare('INSERT INTO quotations (name, supplier_id) VALUES (?, ?) RETURNING id');
+  const updateQuotation = db.prepare(`
+    UPDATE quotations SET name = ?, supplier_id = CASE WHEN ? THEN ? ELSE supplier_id END
+    WHERE id = ? RETURNING id
+  `);
   const removeQuotation = db.prepare('DELETE FROM quotations WHERE id = ?');
   const quotationExists = db.prepare('SELECT 1 FROM quotations WHERE id = ?');
   const listQuotationItems = db.prepare(`
@@ -726,15 +749,32 @@ function openCatalog(filename) {
     deleteQuotationItem(quotationId, id) {
       return Number.isSafeInteger(quotationId) && Number.isSafeInteger(id) && deleteQuotationItem.run(quotationId, id).changes > 0;
     },
+    listSuppliers() {
+      return listSuppliers.all();
+    },
+    saveSupplier(name, id) {
+      if (typeof name !== 'string' || !name.trim() ||
+          (id !== null && (!Number.isSafeInteger(id) || id < 1))) return null;
+      return (id === null ? insertSupplier.get(name.trim()) : updateSupplier.get(name.trim(), id)) ?? null;
+    },
+    deleteSupplier(id) {
+      return Number.isSafeInteger(id) && id > 0 && removeSupplier.run(id).changes > 0;
+    },
     listQuotations() {
       return listQuotations.all().map((quotation) => ({ ...quotation }));
     },
-    saveQuotation(name, id) {
+    saveQuotation(name, id, supplierId) {
       if (typeof name !== 'string' || !name.trim() || (id !== null && (!Number.isSafeInteger(id) || id < 1))) {
         return { status: 'invalid' };
       }
-      const quotation = id === null ? insertQuotation.get(name.trim()) : renameQuotation.get(name.trim(), id);
-      return quotation ? { status: 'saved', quotation: { ...quotation } } : { status: 'missing' };
+      if (supplierId != null && (!Number.isSafeInteger(supplierId) || supplierId < 1)) return { status: 'invalid' };
+      return transaction(() => {
+        if (supplierId != null && !getSupplier.get(supplierId)) return { status: 'invalid-supplier' };
+        const row = id === null
+          ? insertQuotation.get(name.trim(), supplierId ?? null)
+          : updateQuotation.get(name.trim(), Number(supplierId !== undefined), supplierId ?? null, id);
+        return row ? { status: 'saved', quotation: getQuotation.get(row.id) } : { status: 'missing' };
+      });
     },
     deleteQuotation(id) {
       return Number.isSafeInteger(id) && id > 0 && removeQuotation.run(id).changes > 0;
