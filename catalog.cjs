@@ -457,6 +457,9 @@ function openCatalog(filename) {
     if (version < 26) {
       db.exec('ALTER TABLE sales ADD COLUMN ticket_pdf_base64 TEXT; PRAGMA user_version = 26;');
     }
+    if (version < 27) {
+      db.exec(`ALTER TABLE sales ADD COLUMN payment_method TEXT CHECK (payment_method IN ('cash', 'card')); PRAGMA user_version = 27;`);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -519,14 +522,14 @@ function openCatalog(filename) {
     FROM sales ORDER BY id DESC
   `);
   const insertSale = db.prepare(`
-    INSERT INTO sales (request_id, total_cents, item_count, items_json, ticket_business_json, ticket_pdf_base64) VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO sales (request_id, total_cents, item_count, items_json, ticket_business_json, ticket_pdf_base64, payment_method) VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(request_id) DO NOTHING
   `);
   const getSaleTicket = db.prepare(`
-    SELECT id, created_at AS createdAt, items_json AS itemsJson, ticket_business_json AS businessJson, ticket_pdf_base64 AS pdfBase64
+    SELECT id, created_at AS createdAt, items_json AS itemsJson, ticket_business_json AS businessJson, ticket_pdf_base64 AS pdfBase64, payment_method AS paymentMethod
     FROM sales WHERE id = ?
   `);
-  const getSaleByRequest = db.prepare('SELECT id, items_json AS itemsJson FROM sales WHERE request_id = ?');
+  const getSaleByRequest = db.prepare('SELECT id, items_json AS itemsJson, payment_method AS paymentMethod FROM sales WHERE request_id = ?');
 
   const listSuppliers = db.prepare('SELECT id, name FROM suppliers ORDER BY name COLLATE NOCASE, id');
   const insertSupplier = db.prepare('INSERT INTO suppliers (name) VALUES (?) RETURNING id, name');
@@ -1021,11 +1024,12 @@ function openCatalog(filename) {
       const sale = getSaleTicket.get(id);
       if (!sale) return null;
       return {
-        id: sale.id, pdfBase64: sale.pdfBase64, createdAt: sale.createdAt, items: JSON.parse(sale.itemsJson),
+        id: sale.id, paymentMethod: sale.paymentMethod, pdfBase64: sale.pdfBase64, createdAt: sale.createdAt, items: JSON.parse(sale.itemsJson),
         business: sale.businessJson === null ? (getBusinessInfo.get() ?? null) : JSON.parse(sale.businessJson),
       };
     },
-    recordSale(requestId, items, pdfBase64 = null) {
+    recordSale(requestId, items, pdfBase64 = null, paymentMethod = null) {
+      if (paymentMethod !== null && paymentMethod !== 'cash' && paymentMethod !== 'card') return { status: 'invalid' };
       if (pdfBase64 !== null && (typeof pdfBase64 !== 'string' || pdfBase64.length % 4 !== 0 ||
           !pdfBase64.startsWith('JVBERi0') || !/^[A-Za-z0-9+/]+={0,2}$/.test(pdfBase64))) {
         return { status: 'invalid' };
@@ -1051,9 +1055,9 @@ function openCatalog(filename) {
       if (!Number.isSafeInteger(totalCents)) return { status: 'invalid' };
 
       const itemsJson = JSON.stringify(lines);
-      insertSale.run(requestId, totalCents, lines.length, itemsJson, JSON.stringify(getBusinessInfo.get() ?? null), pdfBase64);
+      insertSale.run(requestId, totalCents, lines.length, itemsJson, JSON.stringify(getBusinessInfo.get() ?? null), pdfBase64, paymentMethod);
       const sale = getSaleByRequest.get(requestId);
-      return sale.itemsJson === itemsJson ? { status: 'saved', id: sale.id } : { status: 'invalid' };
+      return sale.itemsJson === itemsJson && sale.paymentMethod === paymentMethod ? { status: 'saved', id: sale.id } : { status: 'invalid' };
     },
     listQuotations() {
       return listQuotations.all().map((quotation) => ({ ...quotation }));
