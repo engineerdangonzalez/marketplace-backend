@@ -460,6 +460,9 @@ function openCatalog(filename) {
     if (version < 27) {
       db.exec(`ALTER TABLE sales ADD COLUMN payment_method TEXT CHECK (payment_method IN ('cash', 'card')); PRAGMA user_version = 27;`);
     }
+    if (version < 28) {
+      db.exec('ALTER TABLE sales ADD COLUMN canceled_at TEXT; PRAGMA user_version = 28;');
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -518,15 +521,21 @@ function openCatalog(filename) {
     'UPDATE supplier_products SET purchase_price_cents = ? WHERE supplier_id = ? AND product_id = ?');
   const deleteSupplierProduct = db.prepare('DELETE FROM supplier_products WHERE supplier_id = ? AND product_id = ?');
   const listSales = db.prepare(`
-    SELECT id, created_at AS createdAt, total_cents AS totalCents, item_count AS itemCount
+    SELECT id, created_at AS createdAt, total_cents AS totalCents, item_count AS itemCount, canceled_at AS canceledAt, payment_method AS paymentMethod, items_json AS itemsJson
     FROM sales ORDER BY id DESC
+  `);
+  const saleRequest = db.prepare('SELECT request_id AS requestId FROM sales WHERE id = ?');
+  const cancellationCode = (requestId) => createHash('sha256').update(requestId).digest('hex').slice(0, 12).toUpperCase();
+  const cancelSale = db.prepare(`
+    UPDATE sales SET canceled_at = coalesce(canceled_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    WHERE id = ? RETURNING canceled_at AS canceledAt
   `);
   const insertSale = db.prepare(`
     INSERT INTO sales (request_id, total_cents, item_count, items_json, ticket_business_json, ticket_pdf_base64, payment_method) VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(request_id) DO NOTHING
   `);
   const getSaleTicket = db.prepare(`
-    SELECT id, created_at AS createdAt, items_json AS itemsJson, ticket_business_json AS businessJson, ticket_pdf_base64 AS pdfBase64, payment_method AS paymentMethod
+    SELECT id, request_id AS requestId, created_at AS createdAt, items_json AS itemsJson, ticket_business_json AS businessJson, ticket_pdf_base64 AS pdfBase64, payment_method AS paymentMethod
     FROM sales WHERE id = ?
   `);
   const getSaleByRequest = db.prepare('SELECT id, items_json AS itemsJson, payment_method AS paymentMethod FROM sales WHERE request_id = ?');
@@ -1016,15 +1025,30 @@ function openCatalog(filename) {
     deleteSupplier(id) {
       return Number.isSafeInteger(id) && id > 0 && removeSupplier.run(id).changes > 0;
     },
+    cancelSale(id, code) {
+      if (!Number.isSafeInteger(id) || id < 1) return null;
+      if (typeof code !== 'string') return null;
+      const sale = saleRequest.get(id);
+      if (!sale || cancellationCode(sale.requestId) !== code.trim().toUpperCase()) return null;
+      return cancelSale.get(id)?.canceledAt ?? null;
+    },
     listSales() {
-      return listSales.all();
+      return listSales.all().map(({ itemsJson, ...sale }) => {
+        const names = JSON.parse(itemsJson).map(({ name, quantity }) =>
+          quantity + ' ' + (name.trim().replace(/\s+/g, ' ') || 'Producto sin nombre'));
+        const characters = Array.from(names.join(', '));
+        const productSummary = characters.length > 100
+          ? characters.slice(0, 99).join('').trimEnd() + '…'
+          : characters.join('');
+        return { ...sale, productSummary };
+      });
     },
     getSaleTicket(id) {
       if (!Number.isSafeInteger(id) || id < 1) return null;
       const sale = getSaleTicket.get(id);
       if (!sale) return null;
       return {
-        id: sale.id, paymentMethod: sale.paymentMethod, pdfBase64: sale.pdfBase64, createdAt: sale.createdAt, items: JSON.parse(sale.itemsJson),
+        id: sale.id, cancellationCode: cancellationCode(sale.requestId), paymentMethod: sale.paymentMethod, pdfBase64: sale.pdfBase64, createdAt: sale.createdAt, items: JSON.parse(sale.itemsJson),
         business: sale.businessJson === null ? (getBusinessInfo.get() ?? null) : JSON.parse(sale.businessJson),
       };
     },

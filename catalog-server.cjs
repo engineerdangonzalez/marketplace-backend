@@ -11,7 +11,7 @@ const catalogOperations = [
   'find', 'suggestInternalCode', 'duplicateProduct', 'saveProduct', 'assignBarcode', 'deleteProduct',
   'listQuotationItems', 'setQuotationItemCost', 'addQuotationItem', 'addManualQuotationItem', 'updateManualQuotationItem', 'promoteManualQuotationItem', 'updateQuotationItem', 'deleteQuotationItem', 'setQuotationItemReviewed',
   'listSuppliers', 'saveSupplier', 'deleteSupplier', 'listSupplierProducts', 'importSupplierProducts', 'saveSupplierProduct', 'deleteSupplierProduct',
-  'listSales', 'recordSale', 'getSaleTicket',
+  'listSales', 'recordSale', 'getSaleTicket', 'cancelSale',
   'listQuotations', 'saveQuotation', 'deleteQuotation',
   'listBrands', 'saveBrand', 'deleteBrand', 'listCategories', 'saveCategory', 'deleteCategory',
   'updateProducts', 'importProducts', 'listProductPhotos', 'listProducts',
