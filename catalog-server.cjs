@@ -11,7 +11,7 @@ const catalogOperations = [
   'find', 'suggestInternalCode', 'duplicateProduct', 'saveProduct', 'assignBarcode', 'deleteProduct',
   'listQuotationItems', 'setQuotationItemCost', 'addQuotationItem', 'addManualQuotationItem', 'updateManualQuotationItem', 'promoteManualQuotationItem', 'updateQuotationItem', 'deleteQuotationItem', 'setQuotationItemReviewed',
   'listSuppliers', 'saveSupplier', 'deleteSupplier', 'listSupplierProducts', 'importSupplierProducts', 'saveSupplierProduct', 'deleteSupplierProduct',
-  'listSales', 'recordSale', 'getSaleTicket', 'cancelSale',
+  'getCardCharge', 'saveCardCharge', 'listSales', 'recordSale', 'getSaleTicket', 'cancelSale',
   'listQuotations', 'saveQuotation', 'deleteQuotation',
   'listBrands', 'saveBrand', 'deleteBrand', 'listCategories', 'saveCategory', 'deleteCategory',
   'updateProducts', 'importProducts', 'listProductPhotos', 'listProducts',
@@ -63,7 +63,7 @@ function createCatalogServer(catalog, token, tls) {
     }
 
     const { operation, args } = payload ?? {};
-    if (!operations.has(operation) || !Array.isArray(args) || args.length > 4) {
+    if (!operations.has(operation) || !Array.isArray(args) || args.length > (operation === 'recordSale' ? 5 : 4)) {
       return reply(400, { error: 'Operación inválida.' });
     }
     if (operation === 'saveProduct' && args[1] !== null && !/^[a-f0-9]{64}$/.test(args[2] ?? '')) {

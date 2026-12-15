@@ -17,7 +17,7 @@ test('records one sale across retries and validates fractional line totals', () 
     const summaries = catalog.listSales();
     assert.equal(summaries.length, 1);
     assert.deepEqual({ ...summaries[0], createdAt: undefined }, {
-      id: sale.id, createdAt: undefined, totalCents: 302, itemCount: 1, canceledAt: null, paymentMethod: null, productSummary: '1.5 Cable',
+      id: sale.id, createdAt: undefined, totalCents: 302, itemCount: 1, canceledAt: null, paymentMethod: null, cardCharge: null, productSummary: '1.5 Cable',
     });
     assert.ok(Number.isFinite(Date.parse(summaries[0].createdAt)));
     const { cancellationCode } = catalog.getSaleTicket(sale.id);
@@ -37,6 +37,35 @@ test('records one sale across retries and validates fractional line totals', () 
     assert.ok(productSummary.startsWith('1.5 Llave ajustable'));
     assert.ok(productSummary.endsWith('…'));
     assert.ok(Array.from(productSummary).length <= 100);
+    const transfer = catalog.recordSale(randomUUID(), items, null, 'transfer');
+    assert.equal(transfer.status, 'saved');
+    assert.equal(catalog.listSales()[0].paymentMethod, 'transfer');
+    assert.equal(catalog.getSaleTicket(transfer.id).paymentMethod, 'transfer');
+  } finally {
+    catalog.close();
+  }
+});
+
+test('applies the configured card charge and keeps the original charge on retries', () => {
+  const catalog = openCatalog(':memory:');
+  try {
+    const items = [{ name: 'Cable', quantity: 1, cents: 1001, totalCents: 1001 }];
+    const settings = { name: 'Mercado Pago', basisPoints: 500, payer: 'business' };
+    const requestId = randomUUID();
+    assert.equal(catalog.saveCardCharge(settings), true);
+    assert.equal(catalog.recordSale(requestId, items, null, 'card').status, 'charge-changed');
+    const sale = catalog.recordSale(requestId, items, null, 'card', settings);
+    assert.equal(sale.status, 'saved');
+    assert.equal(catalog.listSales()[0].totalCents, 951);
+    assert.deepEqual(catalog.getSaleTicket(sale.id).cardCharge, { ...settings, cents: 50 });
+
+    const customer = { ...settings, payer: 'customer' };
+    assert.equal(catalog.saveCardCharge(customer), true);
+    assert.deepEqual(catalog.recordSale(requestId, items, null, 'card', settings), sale);
+    assert.equal(catalog.recordSale(randomUUID(), items, null, 'card', customer).status, 'saved');
+    assert.equal(catalog.listSales()[0].totalCents, 1051);
+    assert.equal(catalog.recordSale(randomUUID(), items, null, 'transfer').status, 'saved');
+    assert.equal(catalog.listSales()[0].totalCents, 1001);
   } finally {
     catalog.close();
   }
