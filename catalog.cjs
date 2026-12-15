@@ -355,6 +355,9 @@ function openCatalog(filename) {
     if (!db.prepare('PRAGMA table_info(quotations)').all().some(({ name }) => name === 'supplier_id')) {
       db.exec('ALTER TABLE quotations ADD COLUMN supplier_id INTEGER REFERENCES suppliers(id) ON DELETE SET NULL');
     }
+    if (!db.prepare('PRAGMA table_info(quotation_items)').all().some(({ name }) => name === 'reviewed')) {
+      db.exec('ALTER TABLE quotation_items ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0 CHECK (reviewed IN (0, 1))');
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -412,17 +415,18 @@ function openCatalog(filename) {
   const removeQuotation = db.prepare('DELETE FROM quotations WHERE id = ?');
   const quotationExists = db.prepare('SELECT 1 FROM quotations WHERE id = ?');
   const listQuotationItems = db.prepare(`
-    SELECT id, product_code AS productCode, item_code AS itemCode, product_name AS name, unit, quantity
+    SELECT id, product_code AS productCode, item_code AS itemCode, product_name AS name, unit, quantity, reviewed
     FROM quotation_items WHERE quotation_id = ? ORDER BY id
   `);
   const addQuotationItem = db.prepare(`
     INSERT INTO quotation_items (quotation_id, product_code, item_code, product_name, unit, quantity)
     SELECT ?, code, CASE WHEN item_code_missing = 0 THEN code END, name, unit, ? FROM products WHERE code = ?
     ON CONFLICT (quotation_id, product_code) DO UPDATE SET quantity = quantity + excluded.quantity
-    WHERE quantity <= 9007199254740991 - excluded.quantity
+    WHERE reviewed = 0 AND quantity <= 9007199254740991 - excluded.quantity
   `);
-  const updateQuotationItem = db.prepare('UPDATE quotation_items SET quantity = ? WHERE quotation_id = ? AND id = ?');
-  const deleteQuotationItem = db.prepare('DELETE FROM quotation_items WHERE quotation_id = ? AND id = ?');
+  const updateQuotationItem = db.prepare('UPDATE quotation_items SET quantity = ? WHERE quotation_id = ? AND id = ? AND reviewed = 0');
+  const setQuotationItemReviewed = db.prepare('UPDATE quotation_items SET reviewed = ? WHERE quotation_id = ? AND id = ? AND quantity = ?');
+  const deleteQuotationItem = db.prepare('DELETE FROM quotation_items WHERE quotation_id = ? AND id = ? AND reviewed = 0');
 
   const summaryColumns = 'code, CASE WHEN item_code_missing = 0 THEN code END AS itemCode, secondary_code AS secondaryCode, barcode, barcode_format AS barcodeFormat, description, name, brand_id AS brandId, (SELECT name FROM brands WHERE id = products.brand_id) AS brand, category_id AS categoryId, (SELECT name FROM categories WHERE id = products.category_id) AS category, size, price_cents AS priceCents, buy_price_cents AS buyPriceCents, offer_price_cents AS offerPriceCents, offer_enabled AS offerEnabled, offer_ends_on AS offerEndsOn, stock, unit, content';
   const columns = `${summaryColumns}, image_key AS imageKey`;
@@ -741,6 +745,11 @@ function openCatalog(filename) {
     addQuotationItem(quotationId, productCode, quantity) {
       if (!Number.isSafeInteger(quotationId) || typeof productCode !== 'string' || !Number.isSafeInteger(quantity) || quantity < 1) return false;
       return transaction(() => !!quotationExists.get(quotationId) && addQuotationItem.run(quotationId, quantity, productCode).changes > 0);
+    },
+    setQuotationItemReviewed(quotationId, id, quantity, reviewed) {
+      return Number.isSafeInteger(quotationId) && Number.isSafeInteger(id) &&
+        Number.isSafeInteger(quantity) && quantity > 0 && typeof reviewed === 'boolean' &&
+        setQuotationItemReviewed.run(Number(reviewed), quotationId, id, quantity).changes > 0;
     },
     updateQuotationItem(quotationId, id, quantity) {
       return Number.isSafeInteger(quotationId) && Number.isSafeInteger(id) &&
