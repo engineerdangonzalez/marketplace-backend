@@ -355,6 +355,9 @@ function openCatalog(filename) {
     if (!db.prepare('PRAGMA table_info(quotations)').all().some(({ name }) => name === 'supplier_id')) {
       db.exec('ALTER TABLE quotations ADD COLUMN supplier_id INTEGER REFERENCES suppliers(id) ON DELETE SET NULL');
     }
+    if (!db.prepare('PRAGMA table_info(quotations)').all().some(({ name }) => name === 'use_supplier_catalog')) {
+      db.exec('ALTER TABLE quotations ADD COLUMN use_supplier_catalog INTEGER NOT NULL DEFAULT 0 CHECK (use_supplier_catalog IN (0, 1))');
+    }
     if (!db.prepare('PRAGMA table_info(quotation_items)').all().some(({ name }) => name === 'reviewed')) {
       db.exec('ALTER TABLE quotation_items ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0 CHECK (reviewed IN (0, 1))');
     }
@@ -392,6 +395,38 @@ function openCatalog(filename) {
         INSERT INTO supplier_products SELECT supplier_id, product_id, purchase_price_cents FROM supplier_products_previous;
         DROP TABLE supplier_products_previous;
         CREATE INDEX supplier_products_product ON supplier_products (product_id);
+      `);
+    }
+    if (!db.prepare('PRAGMA table_info(quotation_items)').all().some(({ name }) => name === 'product_id')) {
+      db.exec(`
+        ALTER TABLE quotation_items RENAME TO quotation_items_previous;
+        CREATE TABLE quotation_items (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          quotation_id INTEGER NOT NULL REFERENCES quotations(id) ON DELETE CASCADE,
+          product_id TEXT REFERENCES products(id) ON DELETE SET NULL,
+          item_code TEXT,
+          product_name TEXT,
+          unit TEXT,
+          quantity INTEGER NOT NULL CHECK (quantity BETWEEN 1 AND 9007199254740991),
+          reviewed INTEGER NOT NULL DEFAULT 0 CHECK (reviewed IN (0, 1)),
+          UNIQUE (quotation_id, product_id)
+        ) STRICT;
+        INSERT INTO quotation_items (id, quotation_id, product_id, item_code, product_name, unit, quantity, reviewed)
+        SELECT qi.id, qi.quotation_id, p.id,
+          CASE WHEN p.id IS NULL THEN qi.item_code END,
+          CASE WHEN p.id IS NULL THEN qi.product_name END,
+          CASE WHEN p.id IS NULL THEN qi.unit END,
+          qi.quantity, qi.reviewed
+        FROM quotation_items_previous qi LEFT JOIN products p ON p.code = qi.product_code;
+        DROP TABLE quotation_items_previous;
+        CREATE INDEX quotation_items_product ON quotation_items (product_id);
+        CREATE TRIGGER preserve_deleted_quotation_product BEFORE DELETE ON products
+        BEGIN
+          UPDATE quotation_items
+          SET item_code = CASE WHEN OLD.item_code_missing = 0 THEN OLD.code END,
+              product_name = OLD.name, unit = OLD.unit
+          WHERE product_id = OLD.id;
+        END;
       `);
     }
     db.exec('COMMIT');
@@ -457,27 +492,36 @@ function openCatalog(filename) {
   const removeSupplier = db.prepare('DELETE FROM suppliers WHERE id = ?');
 
   const quotationWithSupplier = `
-    SELECT q.id, q.name, q.created_at AS createdAt, q.supplier_id AS supplierId, s.name AS supplierName
+    SELECT q.id, q.name, q.created_at AS createdAt, q.supplier_id AS supplierId, s.name AS supplierName, q.use_supplier_catalog AS useSupplierCatalog
     FROM quotations q LEFT JOIN suppliers s ON s.id = q.supplier_id
   `;
   const listQuotations = db.prepare(quotationWithSupplier + ' ORDER BY q.id DESC');
   const getQuotation = db.prepare(quotationWithSupplier + ' WHERE q.id = ?');
   const getSupplier = db.prepare('SELECT id FROM suppliers WHERE id = ?');
-  const insertQuotation = db.prepare('INSERT INTO quotations (name, supplier_id) VALUES (?, ?) RETURNING id');
+  const insertQuotation = db.prepare('INSERT INTO quotations (name, supplier_id, use_supplier_catalog) VALUES (?, ?, 1) RETURNING id');
   const updateQuotation = db.prepare(`
     UPDATE quotations SET name = ?, supplier_id = CASE WHEN ? THEN ? ELSE supplier_id END
     WHERE id = ? RETURNING id
   `);
   const removeQuotation = db.prepare('DELETE FROM quotations WHERE id = ?');
-  const quotationExists = db.prepare('SELECT 1 FROM quotations WHERE id = ?');
   const listQuotationItems = db.prepare(`
-    SELECT id, product_code AS productCode, item_code AS itemCode, product_name AS name, unit, quantity, reviewed
-    FROM quotation_items WHERE quotation_id = ? ORDER BY id
+    SELECT qi.id, qi.product_id AS productId, p.code AS productCode,
+      CASE WHEN p.id IS NULL THEN qi.item_code WHEN p.item_code_missing = 0 THEN p.code END AS itemCode,
+      COALESCE(p.name, qi.product_name, '') AS name,
+      CASE WHEN p.id IS NULL THEN qi.unit ELSE p.unit END AS unit, qi.quantity, qi.reviewed
+    FROM quotation_items qi LEFT JOIN products p ON p.id = qi.product_id
+    WHERE qi.quotation_id = ? ORDER BY qi.id
   `);
   const addQuotationItem = db.prepare(`
-    INSERT INTO quotation_items (quotation_id, product_code, item_code, product_name, unit, quantity)
-    SELECT ?, code, CASE WHEN item_code_missing = 0 THEN code END, name, unit, ? FROM products WHERE code = ?
-    ON CONFLICT (quotation_id, product_code) DO UPDATE SET quantity = quantity + excluded.quantity
+    INSERT INTO quotation_items (quotation_id, product_id, quantity)
+    SELECT q.id, p.id, ?
+    FROM products p JOIN quotations q ON q.id = ?
+    WHERE p.code = ? AND (
+      q.use_supplier_catalog = 0 OR q.supplier_id IS NULL OR EXISTS (
+        SELECT 1 FROM supplier_products sp WHERE sp.supplier_id = q.supplier_id AND sp.product_id = p.id
+      )
+    )
+    ON CONFLICT (quotation_id, product_id) DO UPDATE SET quantity = quantity + excluded.quantity
     WHERE reviewed = 0 AND quantity <= 9007199254740991 - excluded.quantity
   `);
   const updateQuotationItem = db.prepare('UPDATE quotation_items SET quantity = ? WHERE quotation_id = ? AND id = ? AND reviewed = 0');
@@ -800,7 +844,7 @@ function openCatalog(filename) {
     },
     addQuotationItem(quotationId, productCode, quantity) {
       if (!Number.isSafeInteger(quotationId) || typeof productCode !== 'string' || !Number.isSafeInteger(quantity) || quantity < 1) return false;
-      return transaction(() => !!quotationExists.get(quotationId) && addQuotationItem.run(quotationId, quantity, productCode).changes > 0);
+      return addQuotationItem.run(quantity, quotationId, productCode).changes > 0;
     },
     setQuotationItemReviewed(quotationId, id, quantity, reviewed) {
       return Number.isSafeInteger(quotationId) && Number.isSafeInteger(id) &&
