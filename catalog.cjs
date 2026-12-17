@@ -358,6 +358,42 @@ function openCatalog(filename) {
     if (!db.prepare('PRAGMA table_info(quotation_items)').all().some(({ name }) => name === 'reviewed')) {
       db.exec('ALTER TABLE quotation_items ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0 CHECK (reviewed IN (0, 1))');
     }
+    if (!db.prepare('PRAGMA table_info(products)').all().some(({ name }) => name === 'id')) {
+      db.exec(`
+        ALTER TABLE products ADD COLUMN id TEXT;
+        UPDATE products SET id = lower(hex(randomblob(16)));
+        CREATE UNIQUE INDEX products_id ON products (id);
+        CREATE TRIGGER assign_product_id AFTER INSERT ON products WHEN NEW.id IS NULL
+        BEGIN
+          UPDATE products SET id = lower(hex(randomblob(16))) WHERE code = NEW.code;
+        END;
+      `);
+    }
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS supplier_products (
+        supplier_id INTEGER NOT NULL REFERENCES suppliers(id) ON DELETE CASCADE,
+        product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        purchase_price_cents INTEGER CHECK (purchase_price_cents BETWEEN 0 AND 9007199254740991),
+        PRIMARY KEY (supplier_id, product_id)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS supplier_products_product ON supplier_products (product_id);
+    `);
+    if (db.prepare('PRAGMA table_info(supplier_products)').all().some(
+      ({ name, notnull }) => name === 'purchase_price_cents' && notnull
+    )) {
+      db.exec(`
+        ALTER TABLE supplier_products RENAME TO supplier_products_previous;
+        CREATE TABLE supplier_products (
+          supplier_id INTEGER NOT NULL REFERENCES suppliers(id) ON DELETE CASCADE,
+          product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+          purchase_price_cents INTEGER CHECK (purchase_price_cents BETWEEN 0 AND 9007199254740991),
+          PRIMARY KEY (supplier_id, product_id)
+        ) STRICT;
+        INSERT INTO supplier_products SELECT supplier_id, product_id, purchase_price_cents FROM supplier_products_previous;
+        DROP TABLE supplier_products_previous;
+        CREATE INDEX supplier_products_product ON supplier_products (product_id);
+      `);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -395,6 +431,26 @@ function openCatalog(filename) {
   const bulkBarcodeOwner = db.prepare('SELECT id FROM bulk_product_variants WHERE barcode COLLATE NOCASE = ?');
   const removeBulkProduct = db.prepare('DELETE FROM bulk_product_variants WHERE id = ?');
 
+  const listSupplierProducts = db.prepare(`
+    SELECT p.id AS productId, CASE WHEN p.item_code_missing = 0 THEN p.code END AS itemCode,
+      p.name, b.name AS brand, sp.purchase_price_cents AS purchasePriceCents
+    FROM supplier_products sp JOIN products p ON p.id = sp.product_id JOIN brands b ON b.id = p.brand_id
+    WHERE sp.supplier_id = ? ORDER BY p.name COLLATE NOCASE, p.code
+  `);
+  const addSupplierProduct = db.prepare(`
+    INSERT INTO supplier_products (supplier_id, product_id, purchase_price_cents)
+    SELECT s.id, p.id, ? FROM suppliers s CROSS JOIN products p WHERE s.id = ? AND p.id = ?
+    ON CONFLICT (supplier_id, product_id) DO NOTHING
+  `);
+  const addSupplierProductFromCatalog = db.prepare(`
+    INSERT INTO supplier_products (supplier_id, product_id, purchase_price_cents)
+    SELECT ?, id, buy_price_cents FROM products WHERE id = ?
+    ON CONFLICT (supplier_id, product_id) DO NOTHING
+  `);
+  const supplierProductExists = db.prepare('SELECT 1 FROM supplier_products WHERE supplier_id = ? AND product_id = ?');
+  const updateSupplierProduct = db.prepare(
+    'UPDATE supplier_products SET purchase_price_cents = ? WHERE supplier_id = ? AND product_id = ?');
+  const deleteSupplierProduct = db.prepare('DELETE FROM supplier_products WHERE supplier_id = ? AND product_id = ?');
   const listSuppliers = db.prepare('SELECT id, name FROM suppliers ORDER BY name COLLATE NOCASE, id');
   const insertSupplier = db.prepare('INSERT INTO suppliers (name) VALUES (?) RETURNING id, name');
   const updateSupplier = db.prepare('UPDATE suppliers SET name = ? WHERE id = ? RETURNING id, name');
@@ -448,7 +504,7 @@ function openCatalog(filename) {
     SELECT code, image_key AS imageKey FROM products
     WHERE code IN (SELECT value FROM json_each(?)) AND image_key IS NOT NULL
   `);
-  const list = db.prepare(`SELECT ${summaryColumns} FROM products ORDER BY code`);
+  const list = db.prepare(`SELECT id, ${summaryColumns} FROM products ORDER BY code`);
 
   const insertProduct = db.prepare(`
     INSERT INTO products (code, item_code_missing, secondary_code, barcode, barcode_format, description, name, brand_id, category_id, size, price_cents, buy_price_cents, offer_price_cents, offer_enabled, offer_ends_on, stock, unit, content, image_key)
@@ -757,6 +813,35 @@ function openCatalog(filename) {
     },
     deleteQuotationItem(quotationId, id) {
       return Number.isSafeInteger(quotationId) && Number.isSafeInteger(id) && deleteQuotationItem.run(quotationId, id).changes > 0;
+    },
+    listSupplierProducts(supplierId) {
+      return Number.isSafeInteger(supplierId) ? listSupplierProducts.all(supplierId) : [];
+    },
+    importSupplierProducts(supplierId, productIds) {
+      if (!Number.isSafeInteger(supplierId) || !Array.isArray(productIds) ||
+          productIds.some((id) => typeof id !== 'string')) return null;
+      return transaction(() => {
+        if (!getSupplier.get(supplierId)) return null;
+        let added = 0;
+        let skipped = 0;
+        let missing = 0;
+        for (const productId of productIds) {
+          if (addSupplierProductFromCatalog.run(supplierId, productId).changes > 0) added++;
+          else if (supplierProductExists.get(supplierId, productId)) skipped++;
+          else missing++;
+        }
+        return { added, skipped, missing };
+      });
+    },
+    saveSupplierProduct(supplierId, productId, cents, editing) {
+      if (!Number.isSafeInteger(supplierId) || typeof productId !== 'string' ||
+          (cents !== null && (!Number.isSafeInteger(cents) || cents < 0)) || typeof editing !== 'boolean') return false;
+      const statement = editing ? updateSupplierProduct : addSupplierProduct;
+      return statement.run(cents, supplierId, productId).changes > 0;
+    },
+    deleteSupplierProduct(supplierId, productId) {
+      return Number.isSafeInteger(supplierId) && typeof productId === 'string' &&
+        deleteSupplierProduct.run(supplierId, productId).changes > 0;
     },
     listSuppliers() {
       return listSuppliers.all();
