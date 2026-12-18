@@ -9,7 +9,7 @@ const catalogOperations = [
   'getBusinessInfo', 'saveBusinessInfo',
   'listBulkProducts', 'findBulkProductByBarcode', 'createBulkProduct', 'updateBulkProduct', 'deleteBulkProduct',
   'find', 'suggestInternalCode', 'duplicateProduct', 'saveProduct', 'assignBarcode', 'deleteProduct',
-  'listQuotationItems', 'addQuotationItem', 'updateQuotationItem', 'deleteQuotationItem', 'setQuotationItemReviewed',
+  'listQuotationItems', 'addQuotationItem', 'addManualQuotationItem', 'updateManualQuotationItem', 'promoteManualQuotationItem', 'updateQuotationItem', 'deleteQuotationItem', 'setQuotationItemReviewed',
   'listSuppliers', 'saveSupplier', 'deleteSupplier', 'listSupplierProducts', 'importSupplierProducts', 'saveSupplierProduct', 'deleteSupplierProduct',
   'listQuotations', 'saveQuotation', 'deleteQuotation',
   'listBrands', 'saveBrand', 'deleteBrand', 'listCategories', 'saveCategory', 'deleteCategory',

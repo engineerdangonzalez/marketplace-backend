@@ -429,6 +429,12 @@ function openCatalog(filename) {
         END;
       `);
     }
+    if (!db.prepare('PRAGMA table_info(quotation_items)').all().some(({ name }) => name === 'manual')) {
+      db.exec('ALTER TABLE quotation_items ADD COLUMN manual INTEGER NOT NULL DEFAULT 0 CHECK (manual IN (0, 1))');
+    }
+    if (!db.prepare('PRAGMA table_info(quotation_items)').all().some(({ name }) => name === 'manual_brand_id')) {
+      db.exec('ALTER TABLE quotation_items ADD COLUMN manual_brand_id INTEGER REFERENCES brands(id) ON DELETE SET NULL');
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -508,7 +514,7 @@ function openCatalog(filename) {
     SELECT qi.id, qi.product_id AS productId, p.code AS productCode,
       CASE WHEN p.id IS NULL THEN qi.item_code WHEN p.item_code_missing = 0 THEN p.code END AS itemCode,
       COALESCE(p.name, qi.product_name, '') AS name,
-      CASE WHEN p.id IS NULL THEN qi.unit ELSE p.unit END AS unit, qi.quantity, qi.reviewed
+      CASE WHEN p.id IS NULL THEN qi.unit ELSE p.unit END AS unit, qi.quantity, qi.reviewed, qi.manual, qi.manual_brand_id AS manualBrandId
     FROM quotation_items qi LEFT JOIN products p ON p.id = qi.product_id
     WHERE qi.quotation_id = ? ORDER BY qi.id
   `);
@@ -517,13 +523,41 @@ function openCatalog(filename) {
     SELECT q.id, p.id, ?
     FROM products p JOIN quotations q ON q.id = ?
     WHERE p.code = ? AND (
-      q.use_supplier_catalog = 0 OR q.supplier_id IS NULL OR EXISTS (
+      q.supplier_id IS NULL OR EXISTS (
         SELECT 1 FROM supplier_products sp WHERE sp.supplier_id = q.supplier_id AND sp.product_id = p.id
       )
     )
     ON CONFLICT (quotation_id, product_id) DO UPDATE SET quantity = quantity + excluded.quantity
     WHERE reviewed = 0 AND quantity <= 9007199254740991 - excluded.quantity
   `);
+  const addManualQuotationItem = db.prepare(`
+    INSERT INTO quotation_items (quotation_id, product_name, quantity, item_code, unit, manual, manual_brand_id)
+    SELECT id, ?, ?, ?, ?, 1, ? FROM quotations WHERE id = ?
+  `);
+  const manualProductForCatalog = db.prepare(`
+    SELECT item_code AS code, product_name AS name, unit, manual_brand_id AS brandId
+    FROM quotation_items WHERE quotation_id = ? AND id = ? AND manual = 1
+  `);
+  const linkManualProduct = db.prepare(`
+    UPDATE quotation_items
+    SET product_id = (SELECT id FROM products WHERE code = ?),
+        manual = 0, item_code = NULL, product_name = NULL, unit = NULL, manual_brand_id = NULL
+    WHERE quotation_id = ? AND id = ? RETURNING product_id AS productId
+  `);
+  const updateManualQuotationItem = db.prepare(`
+    UPDATE quotation_items SET product_name = ?, quantity = ?, item_code = ?, unit = ?, manual_brand_id = ?
+    WHERE quotation_id = ? AND id = ? AND manual = 1 AND reviewed = 0
+  `);
+  function saveManualQuotationItem(quotationId, input, id) {
+    const { name, quantity, code, unit, brandId = null } = input ?? {};
+    if (!Number.isSafeInteger(quotationId) || typeof name !== 'string' || !name.trim() ||
+        !Number.isSafeInteger(quantity) || quantity < 1 || typeof code !== 'string' ||
+        (brandId !== null && (!Number.isSafeInteger(brandId) || brandId < 1)) ||
+        (unit !== null && !['bolsa', 'pieza', 'kilo', 'litro', 'caja', 'metro'].includes(unit))) return false;
+    const values = [name.trim(), quantity, code.trim() || null, unit, brandId, quotationId];
+    return (id === undefined ? addManualQuotationItem.run(...values) : updateManualQuotationItem.run(...values, id)).changes > 0;
+  }
+
   const updateQuotationItem = db.prepare('UPDATE quotation_items SET quantity = ? WHERE quotation_id = ? AND id = ? AND reviewed = 0');
   const setQuotationItemReviewed = db.prepare('UPDATE quotation_items SET reviewed = ? WHERE quotation_id = ? AND id = ? AND quantity = ?');
   const deleteQuotationItem = db.prepare('DELETE FROM quotation_items WHERE quotation_id = ? AND id = ? AND reviewed = 0');
@@ -841,6 +875,28 @@ function openCatalog(filename) {
     },
     listQuotationItems(quotationId) {
       return Number.isSafeInteger(quotationId) ? listQuotationItems.all(quotationId).map((item) => ({ ...item })) : [];
+    },
+    addManualQuotationItem(quotationId, input) {
+      return saveManualQuotationItem(quotationId, input);
+    },
+    promoteManualQuotationItem(quotationId, id) {
+      if (!Number.isSafeInteger(quotationId) || !Number.isSafeInteger(id)) return 'missing';
+      return transaction(() => {
+        const line = manualProductForCatalog.get(quotationId, id);
+        if (!line) return 'missing';
+        const code = line.code || suggestInternalCode();
+        if (!code) return 'invalid';
+        const result = writeProduct({ ...line, code, brandId: line.brandId ?? 1, priceCents: null }, null);
+        if (result.status === 'duplicate') return 'duplicate';
+        if (result.status !== 'saved') return 'invalid';
+        const { productId } = linkManualProduct.get(code, quotationId, id);
+        const { supplierId } = getQuotation.get(quotationId);
+        if (supplierId !== null) addSupplierProductFromCatalog.run(supplierId, productId);
+        return 'saved';
+      });
+    },
+    updateManualQuotationItem(quotationId, id, input) {
+      return Number.isSafeInteger(id) && id > 0 && saveManualQuotationItem(quotationId, input, id);
     },
     addQuotationItem(quotationId, productCode, quantity) {
       if (!Number.isSafeInteger(quotationId) || typeof productCode !== 'string' || !Number.isSafeInteger(quantity) || quantity < 1) return false;
