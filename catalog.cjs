@@ -435,6 +435,9 @@ function openCatalog(filename) {
     if (!db.prepare('PRAGMA table_info(quotation_items)').all().some(({ name }) => name === 'manual_brand_id')) {
       db.exec('ALTER TABLE quotation_items ADD COLUMN manual_brand_id INTEGER REFERENCES brands(id) ON DELETE SET NULL');
     }
+    if (!db.prepare('PRAGMA table_info(quotation_items)').all().some(({ name }) => name === 'manual_cost_cents')) {
+      db.exec('ALTER TABLE quotation_items ADD COLUMN manual_cost_cents INTEGER CHECK (manual_cost_cents BETWEEN 0 AND 9007199254740991)');
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -514,8 +517,11 @@ function openCatalog(filename) {
     SELECT qi.id, qi.product_id AS productId, p.code AS productCode,
       CASE WHEN p.id IS NULL THEN qi.item_code WHEN p.item_code_missing = 0 THEN p.code END AS itemCode,
       COALESCE(p.name, qi.product_name, '') AS name,
-      CASE WHEN p.id IS NULL THEN qi.unit ELSE p.unit END AS unit, qi.quantity, qi.reviewed, qi.manual, qi.manual_brand_id AS manualBrandId
-    FROM quotation_items qi LEFT JOIN products p ON p.id = qi.product_id
+      CASE WHEN p.id IS NULL THEN qi.unit ELSE p.unit END AS unit, qi.quantity, qi.reviewed, qi.manual, qi.manual_brand_id AS manualBrandId,
+      COALESCE(sp.purchase_price_cents, p.buy_price_cents, qi.manual_cost_cents) AS unitCostCents
+    FROM quotation_items qi JOIN quotations q ON q.id = qi.quotation_id
+    LEFT JOIN products p ON p.id = qi.product_id
+    LEFT JOIN supplier_products sp ON sp.supplier_id = q.supplier_id AND sp.product_id = p.id
     WHERE qi.quotation_id = ? ORDER BY qi.id
   `);
   const addQuotationItem = db.prepare(`
@@ -535,15 +541,22 @@ function openCatalog(filename) {
     SELECT id, ?, ?, ?, ?, 1, ? FROM quotations WHERE id = ?
   `);
   const manualProductForCatalog = db.prepare(`
-    SELECT item_code AS code, product_name AS name, unit, manual_brand_id AS brandId
+    SELECT item_code AS code, product_name AS name, unit, manual_brand_id AS brandId, manual_cost_cents AS buyPriceCents
     FROM quotation_items WHERE quotation_id = ? AND id = ? AND manual = 1
   `);
   const linkManualProduct = db.prepare(`
     UPDATE quotation_items
     SET product_id = (SELECT id FROM products WHERE code = ?),
-        manual = 0, item_code = NULL, product_name = NULL, unit = NULL, manual_brand_id = NULL
+        manual = 0, item_code = NULL, product_name = NULL, unit = NULL, manual_brand_id = NULL, manual_cost_cents = NULL
     WHERE quotation_id = ? AND id = ? RETURNING product_id AS productId
   `);
+  const quotationCostTarget = db.prepare(`
+    SELECT qi.product_id AS productId, qi.manual, q.supplier_id AS supplierId
+    FROM quotation_items qi JOIN quotations q ON q.id = qi.quotation_id
+    WHERE qi.quotation_id = ? AND qi.id = ? AND qi.reviewed = 0
+  `);
+  const setManualQuotationCost = db.prepare('UPDATE quotation_items SET manual_cost_cents = ? WHERE quotation_id = ? AND id = ?');
+  const setProductPurchaseCost = db.prepare('UPDATE products SET buy_price_cents = ? WHERE id = ?');
   const updateManualQuotationItem = db.prepare(`
     UPDATE quotation_items SET product_name = ?, quantity = ?, item_code = ?, unit = ?, manual_brand_id = ?
     WHERE quotation_id = ? AND id = ? AND manual = 1 AND reviewed = 0
@@ -878,6 +891,19 @@ function openCatalog(filename) {
     },
     addManualQuotationItem(quotationId, input) {
       return saveManualQuotationItem(quotationId, input);
+    },
+    setQuotationItemCost(quotationId, id, cents) {
+      if (!Number.isSafeInteger(quotationId) || !Number.isSafeInteger(id) ||
+          (cents !== null && (!Number.isSafeInteger(cents) || cents < 0))) return false;
+      return transaction(() => {
+        const line = quotationCostTarget.get(quotationId, id);
+        if (!line) return false;
+        if (line.manual) return setManualQuotationCost.run(cents, quotationId, id).changes > 0;
+        if (!line.productId) return false;
+        return line.supplierId === null
+          ? setProductPurchaseCost.run(cents, line.productId).changes > 0
+          : updateSupplierProduct.run(cents, line.supplierId, line.productId).changes > 0;
+      });
     },
     promoteManualQuotationItem(quotationId, id) {
       if (!Number.isSafeInteger(quotationId) || !Number.isSafeInteger(id)) return 'missing';
