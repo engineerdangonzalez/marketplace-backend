@@ -553,7 +553,10 @@ function openCatalog(filename) {
     SELECT id, created_at AS createdAt, total_cents AS totalCents, item_count AS itemCount, canceled_at AS canceledAt, payment_method AS paymentMethod, items_json AS itemsJson, card_charge_json AS chargeJson
     FROM sales ORDER BY id DESC
   `);
-  const saleRequest = db.prepare('SELECT request_id AS requestId FROM sales WHERE id = ?');
+  const saleRequest = db.prepare('SELECT request_id AS requestId, created_at AS createdAt FROM sales WHERE id = ?');
+  const saleDay = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'America/Mexico_City', year: 'numeric', month: '2-digit', day: '2-digit',
+  });
   const cancellationCode = (requestId) => createHash('sha256').update(requestId).digest('hex').slice(0, 12).toUpperCase();
   const cancelSale = db.prepare(`
     UPDATE sales SET canceled_at = coalesce(canceled_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -1059,6 +1062,10 @@ function openCatalog(filename) {
       if (typeof code !== 'string') return null;
       const sale = saleRequest.get(id);
       if (!sale || cancellationCode(sale.requestId) !== code.trim().toUpperCase()) return null;
+      const createdAt = Date.parse(sale.createdAt);
+      if (!Number.isFinite(createdAt)) return null;
+      const age = Date.parse(saleDay.format(new Date())) - Date.parse(saleDay.format(createdAt));
+      if (age > 15 * 86_400_000) return null;
       return cancelSale.get(id)?.canceledAt ?? null;
     },
     getCardCharge() {
