@@ -487,12 +487,73 @@ function openCatalog(filename) {
     if (!db.prepare('PRAGMA table_info(business_info)').all().some(({ name }) => name === 'short_description')) {
       db.exec("ALTER TABLE business_info ADD COLUMN short_description TEXT NOT NULL DEFAULT ''");
     }
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS kits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL CHECK (length(trim(name)) BETWEEN 1 AND 120)
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS kit_products (
+        kit_id INTEGER NOT NULL REFERENCES kits(id) ON DELETE CASCADE,
+        product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        quantity INTEGER NOT NULL CHECK (quantity BETWEEN 1 AND 9007199254740991),
+        PRIMARY KEY (kit_id, product_id)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS kit_products_product ON kit_products (product_id);
+    `);
+    db.exec(`CREATE TABLE IF NOT EXISTS coupons (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL UNIQUE,
+      basis_points INTEGER NOT NULL CHECK (basis_points BETWEEN 1 AND 10000),
+      stackable INTEGER NOT NULL CHECK (stackable IN (0, 1))
+    ) STRICT`);
+    const couponFields = db.prepare('PRAGMA table_info(coupons)').all();
+    if (!couponFields.some(({ name }) => name === 'usage_limit')) {
+      db.exec('ALTER TABLE coupons ADD COLUMN usage_limit INTEGER CHECK (usage_limit > 0)');
+    }
+    if (!couponFields.some(({ name }) => name === 'expires_on')) {
+      db.exec('ALTER TABLE coupons ADD COLUMN expires_on TEXT');
+    }
+    if (!db.prepare('PRAGMA table_info(sales)').all().some(({ name }) => name === 'coupons_json')) {
+      db.exec('ALTER TABLE sales ADD COLUMN coupons_json TEXT');
+    }
+    if (!db.prepare('PRAGMA table_info(kits)').all().some(({ name }) => name === 'coupon_id')) {
+      db.exec('ALTER TABLE kits ADD COLUMN coupon_id INTEGER REFERENCES coupons(id) ON DELETE SET NULL');
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
     throw error;
   }
 
+  const couponColumns = 'id, code, basis_points AS basisPoints, stackable, usage_limit AS usageLimit, expires_on AS expiresOn';
+  const listCoupons = db.prepare('SELECT ' + couponColumns + ' FROM coupons ORDER BY code');
+  const getCoupon = db.prepare('SELECT ' + couponColumns + ' FROM coupons WHERE id = ?');
+  const insertCoupon = db.prepare('INSERT INTO coupons (code, basis_points, stackable, usage_limit, expires_on) VALUES (?, ?, ?, ?, ?) ON CONFLICT(code) DO NOTHING');
+  const updateCouponLimits = db.prepare('UPDATE coupons SET usage_limit = ?, expires_on = ? WHERE id = ?');
+  const couponUsage = db.prepare(`
+    SELECT json_extract(entry.value, '$.id') AS id, COUNT(DISTINCT sales.id) AS uses
+    FROM sales, json_each(sales.coupons_json) AS entry GROUP BY json_extract(entry.value, '$.id')
+  `);
+  const countCouponUses = db.prepare(`
+    SELECT COUNT(DISTINCT sales.id) AS uses FROM sales, json_each(sales.coupons_json) AS entry
+    WHERE json_extract(entry.value, '$.id') = ?
+  `);
+  const couponDayFormat = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Mexico_City', year: 'numeric', month: '2-digit', day: '2-digit' });
+
+  function validCouponLimits(limit, date) {
+    if (limit !== null && (!Number.isSafeInteger(limit) || limit < 1)) return false;
+    if (date === null) return true;
+    if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+    const time = new Date(date + 'T00:00:00Z');
+    return Number.isFinite(time.getTime()) && time.toISOString().slice(0, 10) === date;
+  }
+
+  function couponAvailability(coupon, uses, today) {
+    if (coupon.expiresOn && coupon.expiresOn < today) return 'expired';
+    if (coupon.usageLimit !== null && uses >= coupon.usageLimit) return 'exhausted';
+    return 'available';
+  }
+
+  const removeCoupon = db.prepare('DELETE FROM coupons WHERE id = ?');
   const getBusinessInfo = db.prepare('SELECT name, address, phone, email, short_description AS shortDescription FROM business_info WHERE id = 1');
   const saveBusinessInfo = db.prepare(`
     INSERT INTO business_info (id, name, address, phone, email, short_description)
@@ -569,7 +630,7 @@ function openCatalog(filename) {
   const removeCardCharge = db.prepare('DELETE FROM card_charge_settings WHERE id = 1');
 
   const listSales = db.prepare(`
-    SELECT id, created_at AS createdAt, total_cents AS totalCents, item_count AS itemCount, canceled_at AS canceledAt, payment_method AS paymentMethod, items_json AS itemsJson, card_charge_json AS chargeJson
+    SELECT id, created_at AS createdAt, total_cents AS totalCents, item_count AS itemCount, canceled_at AS canceledAt, payment_method AS paymentMethod, items_json AS itemsJson, card_charge_json AS chargeJson, coupons_json AS couponsJson
     FROM sales ORDER BY id DESC
   `);
   const saleRequest = db.prepare('SELECT request_id AS requestId, created_at AS createdAt FROM sales WHERE id = ?');
@@ -582,15 +643,35 @@ function openCatalog(filename) {
     WHERE id = ? RETURNING canceled_at AS canceledAt
   `);
   const insertSale = db.prepare(`
-    INSERT INTO sales (request_id, total_cents, item_count, items_json, ticket_business_json, ticket_pdf_base64, payment_method, card_charge_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO sales (request_id, total_cents, item_count, items_json, ticket_business_json, ticket_pdf_base64, payment_method, card_charge_json, coupons_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(request_id) DO NOTHING
   `);
   const getSaleTicket = db.prepare(`
-    SELECT id, request_id AS requestId, created_at AS createdAt, items_json AS itemsJson, ticket_business_json AS businessJson, ticket_pdf_base64 AS pdfBase64, payment_method AS paymentMethod, card_charge_json AS chargeJson
+    SELECT id, request_id AS requestId, created_at AS createdAt, items_json AS itemsJson, ticket_business_json AS businessJson, ticket_pdf_base64 AS pdfBase64, payment_method AS paymentMethod, card_charge_json AS chargeJson, coupons_json AS couponsJson
     FROM sales WHERE id = ?
   `);
-  const getSaleByRequest = db.prepare('SELECT id, items_json AS itemsJson, payment_method AS paymentMethod, card_charge_json AS chargeJson FROM sales WHERE request_id = ?');
+  const getSaleByRequest = db.prepare('SELECT id, items_json AS itemsJson, payment_method AS paymentMethod, card_charge_json AS chargeJson, coupons_json AS couponsJson FROM sales WHERE request_id = ?');
 
+  const listKits = db.prepare('SELECT id, name, coupon_id AS couponId FROM kits ORDER BY name COLLATE NOCASE, id');
+  const createKit = db.prepare('INSERT INTO kits (name) VALUES (?) RETURNING id, name, coupon_id AS couponId');
+  const renameKit = db.prepare('UPDATE kits SET name = ? WHERE id = ? RETURNING id, name, coupon_id AS couponId');
+  const setKitCoupon = db.prepare('UPDATE kits SET coupon_id = ? WHERE id = ?');
+  const getKitCoupon = db.prepare('SELECT coupon_id AS couponId FROM kits WHERE id = ?');
+  const deleteKit = db.prepare('DELETE FROM kits WHERE id = ?');
+  const updateKitProduct = db.prepare('UPDATE kit_products SET quantity = ? WHERE kit_id = ? AND product_id = ?');
+  const removeKitProduct = db.prepare('DELETE FROM kit_products WHERE kit_id = ? AND product_id = ?');
+  const listKitProducts = db.prepare(`
+    SELECT p.id AS productId, CASE WHEN p.item_code_missing = 0 THEN p.code END AS itemCode,
+      p.name, p.unit, kp.quantity
+    FROM kit_products kp JOIN products p ON p.id = kp.product_id
+    WHERE kp.kit_id = ? ORDER BY p.name COLLATE NOCASE, p.code
+  `);
+  const addKitProduct = db.prepare(`
+    INSERT INTO kit_products (kit_id, product_id, quantity)
+    SELECT k.id, p.id, ? FROM kits k CROSS JOIN products p WHERE k.id = ? AND p.id = ?
+    ON CONFLICT (kit_id, product_id) DO UPDATE SET quantity = kit_products.quantity + excluded.quantity
+    WHERE kit_products.quantity <= 9007199254740991 - excluded.quantity
+  `);
   const listSuppliers = db.prepare('SELECT id, name FROM suppliers ORDER BY name COLLATE NOCASE, id');
   const insertSupplier = db.prepare('INSERT INTO suppliers (name) VALUES (?) RETURNING id, name');
   const updateSupplier = db.prepare('UPDATE suppliers SET name = ? WHERE id = ? RETURNING id, name');
@@ -1074,6 +1155,44 @@ function openCatalog(filename) {
       return Number.isSafeInteger(supplierId) && typeof productId === 'string' &&
         deleteSupplierProduct.run(supplierId, productId).changes > 0;
     },
+    listKits() {
+      return listKits.all();
+    },
+    createKit(name) {
+      if (typeof name !== 'string') return null;
+      const value = name.trim();
+      return value.length > 0 && value.length <= 120 ? createKit.get(value) : null;
+    },
+    renameKit(id, name) {
+      if (!Number.isSafeInteger(id) || id < 1 || typeof name !== 'string') return null;
+      const value = name.trim();
+      return value.length > 0 && value.length <= 120 ? renameKit.get(value, id) ?? null : null;
+    },
+    setKitCoupon(id, couponId) {
+      if (!Number.isSafeInteger(id) || (couponId !== null && !Number.isSafeInteger(couponId))) return false;
+      return transaction(() => {
+        if (couponId !== null && !getCoupon.get(couponId)) return false;
+        return setKitCoupon.run(couponId, id).changes > 0;
+      });
+    },
+    deleteKit(id) {
+      return Number.isSafeInteger(id) && id > 0 && deleteKit.run(id).changes > 0;
+    },
+    updateKitProduct(kitId, productId, quantity) {
+      return Number.isSafeInteger(kitId) && kitId > 0 && typeof productId === 'string' &&
+        Number.isSafeInteger(quantity) && quantity > 0 && updateKitProduct.run(quantity, kitId, productId).changes > 0;
+    },
+    removeKitProduct(kitId, productId) {
+      return Number.isSafeInteger(kitId) && kitId > 0 && typeof productId === 'string' &&
+        removeKitProduct.run(kitId, productId).changes > 0;
+    },
+    listKitProducts(kitId) {
+      return Number.isSafeInteger(kitId) && kitId > 0 ? listKitProducts.all(kitId) : [];
+    },
+    addKitProduct(kitId, productId, quantity) {
+      return Number.isSafeInteger(kitId) && kitId > 0 && typeof productId === 'string' &&
+        Number.isSafeInteger(quantity) && quantity > 0 && addKitProduct.run(quantity, kitId, productId).changes > 0;
+    },
     listSuppliers() {
       return listSuppliers.all();
     },
@@ -1111,15 +1230,39 @@ function openCatalog(filename) {
       return true;
     },
     listSales() {
-      return listSales.all().map(({ itemsJson, chargeJson, ...sale }) => {
+      return listSales.all().map(({ itemsJson, chargeJson, couponsJson, ...sale }) => {
         const names = JSON.parse(itemsJson).map(({ name, quantity }) =>
           quantity + ' ' + (name.trim().replace(/\s+/g, ' ') || 'Producto sin nombre'));
         const characters = Array.from(names.join(', '));
         const productSummary = characters.length > 100
           ? characters.slice(0, 99).join('').trimEnd() + '…'
           : characters.join('');
-        return { ...sale, productSummary, cardCharge: chargeJson ? JSON.parse(chargeJson) : null };
+        return {
+          ...sale, productSummary, cardCharge: chargeJson ? JSON.parse(chargeJson) : null,
+          coupons: JSON.parse(couponsJson ?? '[]'),
+        };
       });
+    },
+    listCoupons() {
+      const counts = new Map(couponUsage.all().map(({ id, uses }) => [id, uses]));
+      const today = couponDayFormat.format(new Date());
+      return listCoupons.all().map((coupon) => {
+        const uses = counts.get(coupon.id) ?? 0;
+        return { ...coupon, stackable: Boolean(coupon.stackable), uses, availability: couponAvailability(coupon, uses, today) };
+      });
+    },
+    createCoupon(code, basisPoints, stackable, usageLimit = null, expiresOn = null) {
+      if (typeof code !== 'string' || !/^[A-Z0-9_-]{1,40}$/.test(code) ||
+          !Number.isInteger(basisPoints) || basisPoints < 1 || basisPoints > 10000 ||
+          typeof stackable !== 'boolean' || !validCouponLimits(usageLimit, expiresOn)) return 'invalid';
+      return insertCoupon.run(code, basisPoints, Number(stackable), usageLimit, expiresOn).changes ? 'saved' : 'duplicate';
+    },
+    updateCouponLimits(id, usageLimit, expiresOn) {
+      if (!Number.isSafeInteger(id) || !validCouponLimits(usageLimit, expiresOn)) return false;
+      return updateCouponLimits.run(usageLimit, expiresOn, id).changes > 0;
+    },
+    deleteCoupon(id) {
+      return Number.isSafeInteger(id) && removeCoupon.run(id).changes > 0;
     },
     getSaleTicket(id) {
       if (!Number.isSafeInteger(id) || id < 1) return null;
@@ -1128,10 +1271,16 @@ function openCatalog(filename) {
       return {
         id: sale.id, cancellationCode: cancellationCode(sale.requestId), paymentMethod: sale.paymentMethod, pdfBase64: sale.pdfBase64, createdAt: sale.createdAt, items: JSON.parse(sale.itemsJson),
         cardCharge: sale.chargeJson ? JSON.parse(sale.chargeJson) : null,
+        coupons: JSON.parse(sale.couponsJson ?? '[]'),
         business: sale.businessJson === null ? (getBusinessInfo.get() ?? null) : JSON.parse(sale.businessJson),
       };
     },
-    recordSale(requestId, items, pdfBase64 = null, paymentMethod = null, expectedCharge = null) {
+    recordSale(requestId, items, pdfBase64 = null, paymentMethod = null, expectedCharge = null, coupons = []) {
+      if (!Array.isArray(coupons) || coupons.some((coupon) => !coupon || !Number.isSafeInteger(coupon.id) ||
+          (coupon.kitId !== undefined && (!Number.isSafeInteger(coupon.kitId) || coupon.kitId < 1))) ||
+          new Set(coupons.map(({ kitId, id }) => kitId === undefined ? 'sale:' + id : 'kit:' + kitId)).size !== coupons.length) {
+        return { status: 'invalid' };
+      }
       if (paymentMethod !== null && paymentMethod !== 'cash' && paymentMethod !== 'card' && paymentMethod !== 'transfer') return { status: 'invalid' };
       if (pdfBase64 !== null && (typeof pdfBase64 !== 'string' || pdfBase64.length % 4 !== 0 ||
           !pdfBase64.startsWith('JVBERi0') || !/^[A-Za-z0-9+/]+={0,2}$/.test(pdfBase64))) {
@@ -1153,6 +1302,10 @@ function openCatalog(filename) {
         }
         const { name, code, unit, quantity, cents, totalCents: lineTotal } = item;
         lines.push({ name, code: code ?? null, unit: unit ?? null, quantity, cents, totalCents: lineTotal });
+        if (item.kitId !== undefined) {
+          if (!Number.isSafeInteger(item.kitId) || typeof item.productId !== 'string') return { status: 'invalid' };
+          Object.assign(lines.at(-1), { kitId: item.kitId, productId: item.productId });
+        }
         totalCents += lineTotal;
       }
       if (!Number.isSafeInteger(totalCents)) return { status: 'invalid' };
@@ -1160,6 +1313,50 @@ function openCatalog(filename) {
       const itemsJson = JSON.stringify(lines);
       return transaction(() => {
         const existing = getSaleByRequest.get(requestId);
+        const currentCoupons = existing
+          ? JSON.parse(existing.couponsJson ?? '[]')
+          : coupons.map(({ id, kitId }) => {
+            const coupon = getCoupon.get(id);
+            return coupon && { ...coupon, kitId };
+          });
+        if (currentCoupons.length !== coupons.length || currentCoupons.some((current, index) =>
+          !current || current.id !== coupons[index].id || current.code !== coupons[index].code ||
+          current.basisPoints !== coupons[index].basisPoints || current.kitId !== coupons[index].kitId ||
+          Boolean(current.stackable) !== coupons[index].stackable)) {
+          return { status: 'coupon-changed' };
+        }
+        const saleCoupons = currentCoupons.filter(({ kitId }) => kitId === undefined);
+        const kitCouponIds = new Set(currentCoupons.filter(({ kitId }) => kitId !== undefined).map(({ id }) => id));
+        if (saleCoupons.some(({ id }) => kitCouponIds.has(id)) ||
+            (saleCoupons.length && currentCoupons.length > 1 && currentCoupons.some(({ stackable }) => !stackable))) {
+          return { status: 'coupon-changed' };
+        }
+        if (!existing && currentCoupons.length) {
+          const today = couponDayFormat.format(new Date());
+          for (const coupon of currentCoupons) {
+            if (coupon.kitId !== undefined) {
+              const kit = getKitCoupon.get(coupon.kitId);
+              const expected = listKitProducts.all(coupon.kitId);
+              const actual = lines.filter(({ kitId }) => kitId === coupon.kitId);
+              const quantities = new Map(actual.map(({ productId, quantity }) => [productId, quantity]));
+              const multiple = expected.length ? quantities.get(expected[0].productId) / expected[0].quantity : 0;
+              if (kit?.couponId !== coupon.id || !Number.isSafeInteger(multiple) || multiple < 1 ||
+                  actual.length !== expected.length || expected.some(({ productId, quantity }) => quantities.get(productId) !== quantity * multiple)) {
+                return { status: 'coupon-changed' };
+              }
+            }
+            const uses = coupon.usageLimit === null ? 0 : countCouponUses.get(coupon.id).uses;
+            const availability = couponAvailability(coupon, uses, today);
+            if (availability !== 'available') return { status: 'coupon-' + availability };
+          }
+        }
+        for (const line of lines) {
+          const coupon = currentCoupons.find(({ kitId }) => kitId !== undefined && kitId === line.kitId);
+          if (coupon) totalCents -= Number((BigInt(line.totalCents) * BigInt(coupon.basisPoints) + 5000n) / 10000n);
+        }
+        const discountRate = Math.min(10000, saleCoupons.reduce((sum, coupon) => sum + coupon.basisPoints, 0));
+        totalCents -= Number((BigInt(totalCents) * BigInt(discountRate) + 5000n) / 10000n);
+        if (currentCoupons.length && totalCents === 0 && paymentMethod !== null) return { status: 'invalid' };
         const recordedCharge = existing?.chargeJson ? JSON.parse(existing.chargeJson) : null;
         const settings = existing ? recordedCharge : paymentMethod === 'card' ? getCardCharge.get() ?? null : null;
         if (settings ? (!expectedCharge || settings.name !== expectedCharge.name ||
@@ -1174,7 +1371,7 @@ function openCatalog(filename) {
         if (!Number.isSafeInteger(adjustedTotal)) return { status: 'invalid' };
         const chargeJson = settings ? JSON.stringify({ ...settings, cents: chargeCents }) : null;
         insertSale.run(requestId, adjustedTotal, lines.length, itemsJson,
-          JSON.stringify(getBusinessInfo.get() ?? null), pdfBase64, paymentMethod, chargeJson);
+          JSON.stringify(getBusinessInfo.get() ?? null), pdfBase64, paymentMethod, chargeJson, coupons.length ? JSON.stringify(currentCoupons.map(({ id, code, basisPoints, stackable, kitId }) => ({ id, code, basisPoints, stackable: Boolean(stackable), kitId }))) : null);
         return { status: 'saved', id: getSaleByRequest.get(requestId).id };
       });
 

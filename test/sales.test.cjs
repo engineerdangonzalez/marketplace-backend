@@ -3,6 +3,51 @@ const { randomUUID } = require('node:crypto');
 const { test } = require('node:test');
 const { openCatalog } = require('../catalog.cjs');
 
+test('lists the coupons saved with a sale after the coupons are deleted', () => {
+  const catalog = openCatalog(':memory:');
+  try {
+    const items = [{ name: 'Cable', quantity: 1, cents: 10000, totalCents: 10000 }];
+    assert.equal(catalog.createCoupon('PROMO', 2500, true), 'saved');
+    assert.equal(catalog.createCoupon('EXTRA', 1000, true), 'saved');
+    const coupons = catalog.listCoupons();
+    const sale = catalog.recordSale(randomUUID(), items, null, 'cash', null, coupons);
+    assert.equal(sale.status, 'saved');
+    for (const { id } of coupons) assert.equal(catalog.deleteCoupon(id), true);
+    assert.deepEqual(catalog.listSales()[0].coupons, coupons.map(({ id, code, basisPoints, stackable }) => ({ id, code, basisPoints, stackable })));
+  } finally {
+    catalog.close();
+  }
+});
+
+test('scopes a linked coupon to complete kits and keeps its sale history', () => {
+  const catalog = openCatalog(':memory:');
+  try {
+    assert.equal(catalog.importProducts([{ number: 2, product: { code: '001', name: 'Cable', priceCents: 500 } }]).imported, 1);
+    const { id: productId } = catalog.listProducts().find(({ code }) => code === '001');
+    const kit = catalog.createKit('KIT');
+    assert.equal(catalog.addKitProduct(kit.id, productId, 2), true);
+    assert.equal(catalog.createCoupon('KITFREE', 10000, false, 1), 'saved');
+    const [coupon] = catalog.listCoupons();
+    assert.equal(catalog.setKitCoupon(kit.id, coupon.id), true);
+    const applied = [{ ...coupon, kitId: kit.id }];
+    const item = { name: 'Cable', cents: 500, kitId: kit.id, productId, quantity: 2, totalCents: 1000 };
+    const standalone = { name: 'Pluma', cents: 250, quantity: 1, totalCents: 250 };
+    assert.equal(catalog.recordSale(randomUUID(), [{ ...item, quantity: 1, totalCents: 500 }], null, null, null, applied).status, 'coupon-changed');
+    const key = randomUUID();
+    const sale = catalog.recordSale(key, [item, standalone], null, 'cash', null, applied);
+    assert.equal(sale.status, 'saved');
+    assert.equal(catalog.listSales()[0].totalCents, 250);
+    assert.equal(catalog.getSaleTicket(sale.id).items[0].kitId, kit.id);
+    assert.equal(catalog.listCoupons()[0].uses, 1);
+    assert.equal(catalog.recordSale(randomUUID(), [item], null, null, null, applied).status, 'coupon-exhausted');
+    assert.equal(catalog.deleteCoupon(coupon.id), true);
+    assert.equal(catalog.listKits()[0].couponId, null);
+    assert.deepEqual(catalog.recordSale(key, [item, standalone], null, 'cash', null, applied), sale);
+  } finally {
+    catalog.close();
+  }
+});
+
 test('records one sale across retries and validates fractional line totals', () => {
   const catalog = openCatalog(':memory:');
   try {
@@ -17,7 +62,7 @@ test('records one sale across retries and validates fractional line totals', () 
     const summaries = catalog.listSales();
     assert.equal(summaries.length, 1);
     assert.deepEqual({ ...summaries[0], createdAt: undefined }, {
-      id: sale.id, createdAt: undefined, totalCents: 302, itemCount: 1, canceledAt: null, paymentMethod: null, cardCharge: null, productSummary: '1.5 Cable',
+      id: sale.id, createdAt: undefined, totalCents: 302, itemCount: 1, canceledAt: null, paymentMethod: null, cardCharge: null, productSummary: '1.5 Cable', coupons: [],
     });
     assert.ok(Number.isFinite(Date.parse(summaries[0].createdAt)));
     const { cancellationCode } = catalog.getSaleTicket(sale.id);
