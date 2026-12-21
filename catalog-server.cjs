@@ -8,7 +8,7 @@ const { openCatalog } = require('./catalog.cjs');
 const catalogOperations = [
   'getBusinessInfo', 'saveBusinessInfo',
   'listBulkProducts', 'findBulkProductByBarcode', 'createBulkProduct', 'updateBulkProduct', 'deleteBulkProduct',
-  'find', 'suggestInternalCode', 'duplicateProduct', 'saveProduct', 'assignBarcode', 'deleteProduct',
+  'find', 'getBarcodeSettings', 'saveBarcodeSettings', 'suggestInternalCode', 'duplicateProduct', 'saveProduct', 'assignBarcode', 'deleteProduct',
   'listQuotationItems', 'setQuotationItemCost', 'addQuotationItem', 'addManualQuotationItem', 'updateManualQuotationItem', 'promoteManualQuotationItem', 'updateQuotationItem', 'deleteQuotationItem', 'setQuotationItemReviewed',
   'listKits', 'createKit', 'renameKit', 'setKitCoupon', 'deleteKit', 'listKitProducts', 'addKitProduct', 'updateKitProduct', 'removeKitProduct',
   'listSuppliers', 'saveSupplier', 'deleteSupplier', 'listSupplierProducts', 'importSupplierProducts', 'saveSupplierProduct', 'copyProductPurchasePrice', 'copySupplierPurchasePrices', 'deleteSupplierProduct',

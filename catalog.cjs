@@ -518,6 +518,11 @@ function openCatalog(filename) {
     if (!db.prepare('PRAGMA table_info(kits)').all().some(({ name }) => name === 'coupon_id')) {
       db.exec('ALTER TABLE kits ADD COLUMN coupon_id INTEGER REFERENCES coupons(id) ON DELETE SET NULL');
     }
+    db.exec(`CREATE TABLE IF NOT EXISTS barcode_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      prefix TEXT NOT NULL,
+      digit_count INTEGER NOT NULL CHECK (digit_count BETWEEN 4 AND 12)
+    ) STRICT`);
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -756,10 +761,18 @@ function openCatalog(filename) {
   const secondaryCodeUsedByOther = db.prepare('SELECT 1 FROM products WHERE secondary_code COLLATE NOCASE = ? AND code IS NOT ? LIMIT 1');
   const byBarcodeInsensitive = db.prepare('SELECT 1 FROM products WHERE barcode COLLATE NOCASE = ? AND code IS NOT ? LIMIT 1');
   const byBarcode = db.prepare(`SELECT ${columns} FROM products WHERE barcode = ?`);
+  const selectBarcodeSettings = db.prepare('SELECT prefix, digit_count AS digitCount FROM barcode_settings WHERE id = 1');
+  const upsertBarcodeSettings = db.prepare(`
+    INSERT INTO barcode_settings (id, prefix, digit_count) VALUES (1, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET prefix = excluded.prefix, digit_count = excluded.digit_count
+  `);
+  function getBarcodeSettings() {
+    return selectBarcodeSettings.get() ?? { prefix: 'BAR-', digitCount: 9 };
+  }
+
   const internalCodePrefixes = new Map([
     ['code', 'INT'],
     ['secondaryCode', 'SEC'],
-    ['barcode', 'BAR'],
   ]);
   const byCaseInsensitiveCode = db.prepare(`
     SELECT ${columns} FROM products
@@ -838,11 +851,13 @@ function openCatalog(filename) {
   }
 
   function suggestInternalCode(field = 'code') {
-    const prefix = internalCodePrefixes.get(field);
-    if (!prefix) return null;
+    const internalPrefix = internalCodePrefixes.get(field);
+    if (!internalPrefix && field !== 'barcode') return null;
+    const { prefix, digitCount } = field === 'barcode'
+      ? getBarcodeSettings() : { prefix: internalPrefix + '-', digitCount: 9 };
     for (let attempt = 0; attempt < 32; attempt++) {
-      const digits = String(randomInt(1_000_000_000)).padStart(9, '0');
-      const code = prefix + '-' + digits;
+      const digits = String(randomInt(10 ** digitCount)).padStart(digitCount, '0');
+      const code = prefix + digits;
       if (!byCaseInsensitiveCode.get(code, code, code) && !bulkBarcodeOwner.get(code)) return code;
     }
     return null;
@@ -1053,6 +1068,14 @@ function openCatalog(filename) {
     },
     deleteBulkProduct(id) {
       return Number.isSafeInteger(id) && id > 0 && removeBulkProduct.run(id).changes > 0;
+    },
+    getBarcodeSettings,
+    saveBarcodeSettings(settings) {
+      const { prefix, digitCount } = settings ?? {};
+      if (typeof prefix !== 'string' || !/^[A-Z0-9_-]{0,16}$/.test(prefix) ||
+          !Number.isInteger(digitCount) || digitCount < 4 || digitCount > 12) return false;
+      upsertBarcodeSettings.run(prefix, digitCount);
+      return true;
     },
     suggestInternalCode,
     duplicateProduct(originalCode) {
