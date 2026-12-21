@@ -484,16 +484,20 @@ function openCatalog(filename) {
         PRAGMA user_version = 30;
       `);
     }
+    if (!db.prepare('PRAGMA table_info(business_info)').all().some(({ name }) => name === 'short_description')) {
+      db.exec("ALTER TABLE business_info ADD COLUMN short_description TEXT NOT NULL DEFAULT ''");
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
     throw error;
   }
 
-  const getBusinessInfo = db.prepare('SELECT name, address, phone, email FROM business_info WHERE id = 1');
+  const getBusinessInfo = db.prepare('SELECT name, address, phone, email, short_description AS shortDescription FROM business_info WHERE id = 1');
   const saveBusinessInfo = db.prepare(`
-    INSERT INTO business_info (id, name, address, phone, email) VALUES (1, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET name = excluded.name, address = excluded.address, phone = excluded.phone, email = excluded.email
+    INSERT INTO business_info (id, name, address, phone, email, short_description)
+    VALUES (1, ?, ?, ?, ?, COALESCE(?, (SELECT short_description FROM business_info WHERE id = 1), ''))
+    ON CONFLICT(id) DO UPDATE SET name = excluded.name, address = excluded.address, phone = excluded.phone, email = excluded.email, short_description = excluded.short_description
   `);
 
   const bulkProductColumns = `
@@ -538,6 +542,21 @@ function openCatalog(filename) {
     ON CONFLICT (supplier_id, product_id) DO NOTHING
   `);
   const supplierProductExists = db.prepare('SELECT 1 FROM supplier_products WHERE supplier_id = ? AND product_id = ?');
+  const copySupplierPurchasePrices = db.prepare(`
+    UPDATE supplier_products AS sp
+    SET purchase_price_cents = p.buy_price_cents
+    FROM products p
+    WHERE sp.supplier_id = ?1 AND p.id = sp.product_id AND p.buy_price_cents IS NOT NULL
+      AND (?2 IS NULL OR sp.product_id IN (SELECT value FROM json_each(?2)))
+  `);
+  const copyProductPurchasePrice = db.prepare(`
+    UPDATE supplier_products AS sp
+    SET purchase_price_cents = p.buy_price_cents
+    FROM products p
+    WHERE sp.supplier_id = ? AND sp.product_id = ? AND p.id = sp.product_id
+      AND p.buy_price_cents IS NOT NULL
+    RETURNING purchase_price_cents AS purchasePriceCents
+  `);
   const updateSupplierProduct = db.prepare(
     'UPDATE supplier_products SET purchase_price_cents = ? WHERE supplier_id = ? AND product_id = ?');
   const deleteSupplierProduct = db.prepare('DELETE FROM supplier_products WHERE supplier_id = ? AND product_id = ?');
@@ -595,10 +614,8 @@ function openCatalog(filename) {
       CASE WHEN p.id IS NULL THEN qi.item_code WHEN p.item_code_missing = 0 THEN p.code END AS itemCode,
       COALESCE(p.name, qi.product_name, '') AS name,
       CASE WHEN p.id IS NULL THEN qi.unit ELSE p.unit END AS unit, qi.quantity, qi.reviewed, qi.manual, qi.manual_brand_id AS manualBrandId,
-      COALESCE(sp.purchase_price_cents, p.buy_price_cents, qi.manual_cost_cents) AS unitCostCents
-    FROM quotation_items qi JOIN quotations q ON q.id = qi.quotation_id
-    LEFT JOIN products p ON p.id = qi.product_id
-    LEFT JOIN supplier_products sp ON sp.supplier_id = q.supplier_id AND sp.product_id = p.id
+      COALESCE(p.buy_price_cents, qi.manual_cost_cents) AS unitCostCents
+    FROM quotation_items qi LEFT JOIN products p ON p.id = qi.product_id
     WHERE qi.quotation_id = ? ORDER BY qi.id
   `);
   const addQuotationItem = db.prepare(`
@@ -628,8 +645,8 @@ function openCatalog(filename) {
     WHERE quotation_id = ? AND id = ? RETURNING product_id AS productId
   `);
   const quotationCostTarget = db.prepare(`
-    SELECT qi.product_id AS productId, qi.manual, q.supplier_id AS supplierId
-    FROM quotation_items qi JOIN quotations q ON q.id = qi.quotation_id
+    SELECT qi.product_id AS productId, qi.manual
+    FROM quotation_items qi
     WHERE qi.quotation_id = ? AND qi.id = ? AND qi.reviewed = 0
   `);
   const setManualQuotationCost = db.prepare('UPDATE quotation_items SET manual_cost_cents = ? WHERE quotation_id = ? AND id = ?');
@@ -910,8 +927,11 @@ function openCatalog(filename) {
       const [name, address, phone, email] = fields.map((field) => input[field].trim());
       if (!name || name.length > 120 || address.length > 300 || phone.length > 40 || email.length > 254 ||
           (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) return null;
-      saveBusinessInfo.run(name, address, phone, email);
-      return { name, address, phone, email };
+      if (input.shortDescription !== undefined && typeof input.shortDescription !== 'string') return null;
+      const shortDescription = input.shortDescription?.trim() ?? null;
+      if (shortDescription !== null && shortDescription.length > 160) return null;
+      saveBusinessInfo.run(name, address, phone, email, shortDescription);
+      return getBusinessInfo.get();
     },
     listBulkProducts(productCode) {
       if (productCode === undefined) return listBulkProducts.all();
@@ -977,9 +997,7 @@ function openCatalog(filename) {
         if (!line) return false;
         if (line.manual) return setManualQuotationCost.run(cents, quotationId, id).changes > 0;
         if (!line.productId) return false;
-        return line.supplierId === null
-          ? setProductPurchaseCost.run(cents, line.productId).changes > 0
-          : updateSupplierProduct.run(cents, line.supplierId, line.productId).changes > 0;
+        return setProductPurchaseCost.run(cents, line.productId).changes > 0;
       });
     },
     promoteManualQuotationItem(quotationId, id) {
@@ -1035,6 +1053,16 @@ function openCatalog(filename) {
         }
         return { added, skipped, missing };
       });
+    },
+    copySupplierPurchasePrices(supplierId, productIds) {
+      if (!Number.isSafeInteger(supplierId) || (productIds !== null &&
+          (!Array.isArray(productIds) || productIds.some((id) => typeof id !== 'string')))) return null;
+      const selection = productIds === null ? null : JSON.stringify(productIds);
+      return Number(copySupplierPurchasePrices.run({ 1: supplierId, 2: selection }).changes);
+    },
+    copyProductPurchasePrice(supplierId, productId) {
+      if (!Number.isSafeInteger(supplierId) || typeof productId !== 'string') return null;
+      return copyProductPurchasePrice.get(supplierId, productId)?.purchasePriceCents ?? null;
     },
     saveSupplierProduct(supplierId, productId, cents, editing) {
       if (!Number.isSafeInteger(supplierId) || typeof productId !== 'string' ||
