@@ -1,6 +1,23 @@
 const { DatabaseSync } = require('node:sqlite');
 const { createHash, randomInt, randomUUID } = require('node:crypto');
 
+function kitBarcodeGenerator(db) {
+  const used = db.prepare(`
+    SELECT 1 FROM kits WHERE barcode = $barcode
+    UNION ALL SELECT 1 FROM bulk_product_variants WHERE barcode COLLATE NOCASE = $barcode
+    UNION ALL SELECT 1 FROM products WHERE code COLLATE NOCASE = $barcode OR
+      secondary_code COLLATE NOCASE = $barcode OR barcode COLLATE NOCASE = $barcode
+    LIMIT 1
+  `);
+  return () => {
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const barcode = 'KIT' + String(randomInt(1_000_000_000)).padStart(9, '0');
+      if (!used.get({ barcode })) return barcode;
+    }
+    throw new Error('No se pudo generar un código de barras para el kit.');
+  };
+}
+
 const productFields = ['code', 'name'];
 
 function productRevision(product) {
@@ -523,6 +540,50 @@ function openCatalog(filename) {
       prefix TEXT NOT NULL,
       digit_count INTEGER NOT NULL CHECK (digit_count BETWEEN 4 AND 12)
     ) STRICT`);
+    if (!db.prepare('PRAGMA table_info(kits)').all().some(({ name }) => name === 'barcode')) {
+      db.exec('ALTER TABLE kits ADD COLUMN barcode TEXT COLLATE NOCASE');
+    }
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS kits_barcode ON kits (barcode)');
+    const kitsWithoutBarcode = db.prepare('SELECT id FROM kits WHERE barcode IS NULL').all();
+    if (kitsWithoutBarcode.length) {
+      const generateBarcode = kitBarcodeGenerator(db);
+      const backfill = db.prepare('UPDATE kits SET barcode = ? WHERE id = ?');
+      for (const { id } of kitsWithoutBarcode) backfill.run(generateBarcode(), id);
+    }
+    const manualPriceWasRequired = db.prepare('PRAGMA table_info(kit_manual_products)').all()
+      .some(({ name, notnull }) => name === 'price_cents' && notnull);
+    if (manualPriceWasRequired) db.exec('ALTER TABLE kit_manual_products RENAME TO kit_manual_products_legacy');
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS kit_manual_products (
+        id TEXT PRIMARY KEY,
+        kit_id INTEGER NOT NULL REFERENCES kits(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        item_code TEXT,
+        unit TEXT CHECK (unit IN ('bolsa', 'pieza', 'kilo', 'litro', 'caja', 'metro')),
+        quantity INTEGER NOT NULL CHECK (quantity BETWEEN 1 AND 9007199254740991),
+        price_cents INTEGER CHECK (price_cents BETWEEN 0 AND 9007199254740991)
+      ) STRICT;
+    `);
+    if (manualPriceWasRequired) {
+      db.exec(`
+        INSERT INTO kit_manual_products (id, kit_id, name, item_code, unit, quantity, price_cents)
+        SELECT id, kit_id, name, item_code, unit, quantity, price_cents FROM kit_manual_products_legacy;
+        DROP TABLE kit_manual_products_legacy;
+      `);
+    }
+    db.exec('CREATE INDEX IF NOT EXISTS kit_manual_products_kit ON kit_manual_products (kit_id)');
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS kit_bulk_products (
+        kit_id INTEGER NOT NULL REFERENCES kits(id) ON DELETE CASCADE,
+        variant_id INTEGER NOT NULL REFERENCES bulk_product_variants(id) ON DELETE CASCADE,
+        quantity_milli INTEGER NOT NULL CHECK (quantity_milli BETWEEN 1 AND 9007199254740991),
+        PRIMARY KEY (kit_id, variant_id)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS kit_bulk_products_variant ON kit_bulk_products (variant_id);
+    `);
+    if (!db.prepare('PRAGMA table_info(sales)').all().some(({ name }) => name === 'deleted_at')) {
+      db.exec('ALTER TABLE sales ADD COLUMN deleted_at TEXT');
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -636,16 +697,19 @@ function openCatalog(filename) {
 
   const listSales = db.prepare(`
     SELECT id, created_at AS createdAt, total_cents AS totalCents, item_count AS itemCount, canceled_at AS canceledAt, payment_method AS paymentMethod, items_json AS itemsJson, card_charge_json AS chargeJson, coupons_json AS couponsJson
-    FROM sales ORDER BY id DESC
+    FROM sales WHERE deleted_at IS NULL ORDER BY id DESC
   `);
-  const saleRequest = db.prepare('SELECT request_id AS requestId, created_at AS createdAt FROM sales WHERE id = ?');
+  const saleRequest = db.prepare('SELECT request_id AS requestId, created_at AS createdAt FROM sales WHERE id = ? AND deleted_at IS NULL');
   const saleDay = new Intl.DateTimeFormat('sv-SE', {
     timeZone: 'America/Mexico_City', year: 'numeric', month: '2-digit', day: '2-digit',
   });
   const cancellationCode = (requestId) => createHash('sha256').update(requestId).digest('hex').slice(0, 12).toUpperCase();
   const cancelSale = db.prepare(`
     UPDATE sales SET canceled_at = coalesce(canceled_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-    WHERE id = ? RETURNING canceled_at AS canceledAt
+    WHERE id = ? AND deleted_at IS NULL RETURNING canceled_at AS canceledAt
+  `);
+  const deleteSale = db.prepare(`
+    UPDATE sales SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND deleted_at IS NULL
   `);
   const insertSale = db.prepare(`
     INSERT INTO sales (request_id, total_cents, item_count, items_json, ticket_business_json, ticket_pdf_base64, payment_method, card_charge_json, coupons_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -653,13 +717,16 @@ function openCatalog(filename) {
   `);
   const getSaleTicket = db.prepare(`
     SELECT id, request_id AS requestId, created_at AS createdAt, items_json AS itemsJson, ticket_business_json AS businessJson, ticket_pdf_base64 AS pdfBase64, payment_method AS paymentMethod, card_charge_json AS chargeJson, coupons_json AS couponsJson
-    FROM sales WHERE id = ?
+    FROM sales WHERE id = ? AND deleted_at IS NULL
   `);
   const getSaleByRequest = db.prepare('SELECT id, items_json AS itemsJson, payment_method AS paymentMethod, card_charge_json AS chargeJson, coupons_json AS couponsJson FROM sales WHERE request_id = ?');
 
-  const listKits = db.prepare('SELECT id, name, coupon_id AS couponId FROM kits ORDER BY name COLLATE NOCASE, id');
-  const createKit = db.prepare('INSERT INTO kits (name) VALUES (?) RETURNING id, name, coupon_id AS couponId');
-  const renameKit = db.prepare('UPDATE kits SET name = ? WHERE id = ? RETURNING id, name, coupon_id AS couponId');
+  const kitColumns = 'id, name, coupon_id AS couponId, barcode';
+  const listKits = db.prepare('SELECT ' + kitColumns + ' FROM kits ORDER BY name COLLATE NOCASE, id');
+  const findKitByBarcode = db.prepare('SELECT ' + kitColumns + ' FROM kits WHERE barcode = ?');
+  const createKit = db.prepare('INSERT INTO kits (name, barcode) VALUES (?, ?) RETURNING ' + kitColumns);
+  const renameKit = db.prepare('UPDATE kits SET name = ? WHERE id = ? RETURNING ' + kitColumns);
+  const generateKitBarcode = kitBarcodeGenerator(db);
   const setKitCoupon = db.prepare('UPDATE kits SET coupon_id = ? WHERE id = ?');
   const getKitCoupon = db.prepare('SELECT coupon_id AS couponId FROM kits WHERE id = ?');
   const deleteKit = db.prepare('DELETE FROM kits WHERE id = ?');
@@ -667,10 +734,47 @@ function openCatalog(filename) {
   const removeKitProduct = db.prepare('DELETE FROM kit_products WHERE kit_id = ? AND product_id = ?');
   const listKitProducts = db.prepare(`
     SELECT p.id AS productId, CASE WHEN p.item_code_missing = 0 THEN p.code END AS itemCode,
-      p.name, p.unit, kp.quantity
+      p.name, p.unit, kp.quantity, 0 AS manual, NULL AS priceCents, NULL AS bulkVariantId
     FROM kit_products kp JOIN products p ON p.id = kp.product_id
-    WHERE kp.kit_id = ? ORDER BY p.name COLLATE NOCASE, p.code
+    WHERE kp.kit_id = $kitId
+    UNION ALL
+    SELECT id, item_code, name, unit, quantity, 1, price_cents, NULL
+    FROM kit_manual_products WHERE kit_id = $kitId
+    UNION ALL
+    SELECT 'bulk:' || b.id, COALESCE(b.barcode, CASE WHEN p.item_code_missing = 0 THEN p.code END),
+      COALESCE(NULLIF(b.granel_name, ''), p.name), b.unit, kb.quantity_milli / 1000.0, 0, b.unit_price_cents, b.id
+    FROM kit_bulk_products kb JOIN bulk_product_variants b ON b.id = kb.variant_id
+    JOIN products p ON p.code = b.product_code WHERE kb.kit_id = $kitId
+    ORDER BY name COLLATE NOCASE, productId
   `);
+  const insertKitBulkProduct = db.prepare(`
+    INSERT INTO kit_bulk_products (kit_id, variant_id, quantity_milli)
+    SELECT k.id, b.id, ? FROM kits k CROSS JOIN bulk_product_variants b WHERE k.id = ? AND b.id = ?
+    ON CONFLICT (kit_id, variant_id) DO UPDATE SET quantity_milli = quantity_milli + excluded.quantity_milli
+    WHERE quantity_milli <= 9007199254740991 - excluded.quantity_milli
+  `);
+  const updateKitBulkProduct = db.prepare('UPDATE kit_bulk_products SET quantity_milli = ? WHERE kit_id = ? AND variant_id = ?');
+  const removeKitBulkProduct = db.prepare('DELETE FROM kit_bulk_products WHERE kit_id = ? AND variant_id = ?');
+  const getKitBulkProduct = db.prepare(`
+    SELECT b.unit_price_cents AS priceCents FROM kit_bulk_products kb
+    JOIN bulk_product_variants b ON b.id = kb.variant_id WHERE kb.kit_id = ? AND kb.variant_id = ?
+  `);
+
+  function bulkQuantityMilli(quantity) {
+    const milli = Math.round(quantity * 1000);
+    return Number.isSafeInteger(milli) && milli > 0 && milli / 1000 === quantity ? milli : null;
+  }
+
+  const insertKitManualProduct = db.prepare(`
+    INSERT INTO kit_manual_products (id, kit_id, name, item_code, unit, quantity, price_cents)
+    SELECT ?, id, ?, ?, ?, ?, ? FROM kits WHERE id = ?
+  `);
+  const updateKitManualProduct = db.prepare(`
+    UPDATE kit_manual_products SET name = ?, item_code = ?, unit = ?, quantity = ?, price_cents = ?
+    WHERE kit_id = ? AND id = ?
+  `);
+  const removeKitManualProduct = db.prepare('DELETE FROM kit_manual_products WHERE kit_id = ? AND id = ?');
+  const getKitManualProduct = db.prepare('SELECT price_cents AS priceCents FROM kit_manual_products WHERE kit_id = ? AND id = ?');
   const addKitProduct = db.prepare(`
     INSERT INTO kit_products (kit_id, product_id, quantity)
     SELECT k.id, p.id, ? FROM kits k CROSS JOIN products p WHERE k.id = ? AND p.id = ?
@@ -843,7 +947,7 @@ function openCatalog(filename) {
   `);
 
   function identifierTaken(value, originalCode, includeSecondary = true) {
-    if (bulkBarcodeOwner.get(value)) return true;
+    if (bulkBarcodeOwner.get(value) || findKitByBarcode.get(value)) return true;
     const codeMatch = byCode.get(value);
     const barcodeMatch = byBarcode.get(value);
     return [codeMatch, barcodeMatch].some((match) => match && match.code !== originalCode) ||
@@ -858,7 +962,7 @@ function openCatalog(filename) {
     for (let attempt = 0; attempt < 32; attempt++) {
       const digits = String(randomInt(10 ** digitCount)).padStart(digitCount, '0');
       const code = prefix + digits;
-      if (!byCaseInsensitiveCode.get(code, code, code) && !bulkBarcodeOwner.get(code)) return code;
+      if (!byCaseInsensitiveCode.get(code, code, code) && !bulkBarcodeOwner.get(code) && !findKitByBarcode.get(code)) return code;
     }
     return null;
   }
@@ -1040,7 +1144,7 @@ function openCatalog(filename) {
       if (!validBulkProduct(input)) return { status: 'invalid' };
       return transaction(() => {
         const barcode = input.barcode?.trim() || null;
-        if (barcode && (bulkBarcodeOwner.get(barcode) || byCaseInsensitiveCode.get(barcode, barcode, barcode))) {
+        if (barcode && (bulkBarcodeOwner.get(barcode) || findKitByBarcode.get(barcode) || byCaseInsensitiveCode.get(barcode, barcode, barcode))) {
           return { status: 'duplicate' };
         }
         const inserted = insertBulkProduct.get(input.unit, input.unitPriceCents, input.granelName?.trim() || null, barcode, input.productCode);
@@ -1053,6 +1157,7 @@ function openCatalog(filename) {
       return transaction(() => {
         const barcode = input.barcode?.trim() || null;
         if (barcode) {
+          if (findKitByBarcode.get(barcode)) return { status: 'duplicate' };
           const owner = bulkBarcodeOwner.get(barcode);
           if ((owner && owner.id !== id) || byCaseInsensitiveCode.get(barcode, barcode, barcode)) {
             return { status: 'duplicate' };
@@ -1181,10 +1286,14 @@ function openCatalog(filename) {
     listKits() {
       return listKits.all();
     },
+    findKitByBarcode(barcode) {
+      return typeof barcode === 'string' ? findKitByBarcode.get(barcode.trim()) ?? null : null;
+    },
     createKit(name) {
       if (typeof name !== 'string') return null;
       const value = name.trim();
-      return value.length > 0 && value.length <= 120 ? createKit.get(value) : null;
+      return value.length > 0 && value.length <= 120
+        ? transaction(() => createKit.get(value, generateKitBarcode())) : null;
     },
     renameKit(id, name) {
       if (!Number.isSafeInteger(id) || id < 1 || typeof name !== 'string') return null;
@@ -1202,15 +1311,41 @@ function openCatalog(filename) {
       return Number.isSafeInteger(id) && id > 0 && deleteKit.run(id).changes > 0;
     },
     updateKitProduct(kitId, productId, quantity) {
+      if (Number.isSafeInteger(kitId) && typeof productId === 'string' && productId.startsWith('bulk:')) {
+        const milli = bulkQuantityMilli(quantity);
+        const variantId = Number(productId.slice(5));
+        return milli !== null && Number.isSafeInteger(variantId) && updateKitBulkProduct.run(milli, kitId, variantId).changes > 0;
+      }
       return Number.isSafeInteger(kitId) && kitId > 0 && typeof productId === 'string' &&
         Number.isSafeInteger(quantity) && quantity > 0 && updateKitProduct.run(quantity, kitId, productId).changes > 0;
     },
     removeKitProduct(kitId, productId) {
+      if (Number.isSafeInteger(kitId) && typeof productId === 'string' && productId.startsWith('bulk:')) {
+        const variantId = Number(productId.slice(5));
+        return Number.isSafeInteger(variantId) && removeKitBulkProduct.run(kitId, variantId).changes > 0;
+      }
       return Number.isSafeInteger(kitId) && kitId > 0 && typeof productId === 'string' &&
-        removeKitProduct.run(kitId, productId).changes > 0;
+        (productId.startsWith('manual:') ? removeKitManualProduct : removeKitProduct).run(kitId, productId).changes > 0;
+    },
+    saveKitManualProduct(kitId, input, id = null) {
+      const { name, itemCode = null, unit = null, quantity, priceCents = null } = input ?? {};
+      if (!Number.isSafeInteger(kitId) || kitId < 1 || typeof name !== 'string' || !name.trim() ||
+          name.trim().length > 160 || (itemCode !== null && (typeof itemCode !== 'string' || itemCode.trim().length > 60)) ||
+          (unit !== null && !['bolsa', 'pieza', 'kilo', 'litro', 'caja', 'metro'].includes(unit)) ||
+          !Number.isSafeInteger(quantity) || quantity < 1 ||
+          (priceCents !== null && (!Number.isSafeInteger(priceCents) || priceCents < 0 || !Number.isSafeInteger(priceCents * quantity))) ||
+          (id !== null && (typeof id !== 'string' || !id.startsWith('manual:')))) return false;
+      const values = [name.trim(), itemCode?.trim() || null, unit, quantity, priceCents, kitId];
+      return (id === null ? insertKitManualProduct.run('manual:' + randomUUID(), ...values)
+        : updateKitManualProduct.run(...values, id)).changes > 0;
     },
     listKitProducts(kitId) {
-      return Number.isSafeInteger(kitId) && kitId > 0 ? listKitProducts.all(kitId) : [];
+      return Number.isSafeInteger(kitId) && kitId > 0 ? listKitProducts.all({ kitId }) : [];
+    },
+    addKitBulkProduct(kitId, variantId, quantity) {
+      const milli = bulkQuantityMilli(quantity);
+      return milli !== null && Number.isSafeInteger(kitId) && Number.isSafeInteger(variantId) &&
+        insertKitBulkProduct.run(milli, kitId, variantId).changes > 0;
     },
     addKitProduct(kitId, productId, quantity) {
       return Number.isSafeInteger(kitId) && kitId > 0 && typeof productId === 'string' &&
@@ -1226,6 +1361,9 @@ function openCatalog(filename) {
     },
     deleteSupplier(id) {
       return Number.isSafeInteger(id) && id > 0 && removeSupplier.run(id).changes > 0;
+    },
+    deleteSale(id) {
+      return Number.isSafeInteger(id) && id > 0 && deleteSale.run(id).changes > 0;
     },
     cancelSale(id, code) {
       if (!Number.isSafeInteger(id) || id < 1) return null;
@@ -1336,6 +1474,18 @@ function openCatalog(filename) {
       const itemsJson = JSON.stringify(lines);
       return transaction(() => {
         const existing = getSaleByRequest.get(requestId);
+        if (!existing && lines.some((line) => {
+          if (line.productId?.startsWith('bulk:')) {
+            const variantId = Number(line.productId.slice(5));
+            return !Number.isSafeInteger(variantId) || bulkQuantityMilli(line.quantity) === null ||
+              getKitBulkProduct.get(line.kitId, variantId)?.priceCents !== line.cents;
+          }
+          if (!line.productId?.startsWith('manual:')) return false;
+          const item = getKitManualProduct.get(line.kitId, line.productId);
+          return !item || (item.priceCents ?? 0) !== line.cents;
+        })) {
+          return { status: 'invalid' };
+        }
         const currentCoupons = existing
           ? JSON.parse(existing.couponsJson ?? '[]')
           : coupons.map(({ id, kitId }) => {
@@ -1359,12 +1509,15 @@ function openCatalog(filename) {
           for (const coupon of currentCoupons) {
             if (coupon.kitId !== undefined) {
               const kit = getKitCoupon.get(coupon.kitId);
-              const expected = listKitProducts.all(coupon.kitId);
+              const expected = listKitProducts.all({ kitId: coupon.kitId });
               const actual = lines.filter(({ kitId }) => kitId === coupon.kitId);
               const quantities = new Map(actual.map(({ productId, quantity }) => [productId, quantity]));
-              const multiple = expected.length ? quantities.get(expected[0].productId) / expected[0].quantity : 0;
+              const multiple = expected.length ? Math.round(quantities.get(expected[0].productId) / expected[0].quantity) : 0;
               if (kit?.couponId !== coupon.id || !Number.isSafeInteger(multiple) || multiple < 1 ||
-                  actual.length !== expected.length || expected.some(({ productId, quantity }) => quantities.get(productId) !== quantity * multiple)) {
+                  actual.length !== expected.length || expected.some(({ productId, quantity, bulkVariantId }) => {
+                    const total = quantity * multiple;
+                    return quantities.get(productId) !== (bulkVariantId === null ? total : Math.round(total * 1000) / 1000);
+                  })) {
                 return { status: 'coupon-changed' };
               }
             }
@@ -1518,7 +1671,7 @@ function openCatalog(filename) {
       }
       const value = barcode.trim();
       return transaction(() => {
-        if (bulkBarcodeOwner.get(value) || byCaseInsensitiveCode.all(value, value, value).some((row) => row.code !== code)) {
+        if (bulkBarcodeOwner.get(value) || findKitByBarcode.get(value) || byCaseInsensitiveCode.all(value, value, value).some((row) => row.code !== code)) {
           return { status: 'duplicate' };
         }
         const product = setProductBarcode.get(value, code);
