@@ -593,6 +593,9 @@ function openCatalog(filename) {
     if (!db.prepare('PRAGMA table_info(sales)').all().some(({ name }) => name === 'cash_received_cents')) {
       db.exec('ALTER TABLE sales ADD COLUMN cash_received_cents INTEGER CHECK (cash_received_cents >= 0)');
     }
+    if (!db.prepare('PRAGMA table_info(business_info)').all().some(({ name }) => name === 'ticket_message_style')) {
+      db.exec("ALTER TABLE business_info ADD COLUMN ticket_message_style TEXT NOT NULL DEFAULT 'normal'");
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -632,14 +635,16 @@ function openCatalog(filename) {
   }
 
   const removeCoupon = db.prepare('DELETE FROM coupons WHERE id = ?');
-  const getBusinessInfo = db.prepare('SELECT name, address, phone, email, short_description AS shortDescription, ticket_message AS ticketMessage, ticket_message_expires_on AS ticketMessageExpiresOn FROM business_info WHERE id = 1');
+  const getBusinessInfo = db.prepare('SELECT name, address, phone, email, short_description AS shortDescription, ticket_message AS ticketMessage, ticket_message_expires_on AS ticketMessageExpiresOn, ticket_message_style AS ticketMessageStyle FROM business_info WHERE id = 1');
   const saveBusinessInfo = db.prepare(`
-    INSERT INTO business_info (id, name, address, phone, email, short_description, ticket_message, ticket_message_expires_on)
+    INSERT INTO business_info (id, name, address, phone, email, short_description, ticket_message, ticket_message_expires_on, ticket_message_style)
     VALUES (1, ?, ?, ?, ?, COALESCE(?, (SELECT short_description FROM business_info WHERE id = 1), ''),
       COALESCE(?, (SELECT ticket_message FROM business_info WHERE id = 1), ''),
-      COALESCE(?, (SELECT ticket_message_expires_on FROM business_info WHERE id = 1), ''))
+      COALESCE(?, (SELECT ticket_message_expires_on FROM business_info WHERE id = 1), ''),
+      COALESCE(?, (SELECT ticket_message_style FROM business_info WHERE id = 1), 'normal'))
     ON CONFLICT(id) DO UPDATE SET name = excluded.name, address = excluded.address, phone = excluded.phone, email = excluded.email, short_description = excluded.short_description, ticket_message = excluded.ticket_message,
-      ticket_message_expires_on = excluded.ticket_message_expires_on
+      ticket_message_expires_on = excluded.ticket_message_expires_on,
+      ticket_message_style = excluded.ticket_message_style
   `);
 
   const bulkProductColumns = `
@@ -1150,7 +1155,9 @@ function openCatalog(filename) {
       if (ticketMessage !== null && ticketMessage.length > 240) return null;
       const ticketMessageExpiresOn = input.ticketMessageExpiresOn;
       if (ticketMessageExpiresOn !== undefined && ticketMessageExpiresOn !== '' && !validCalendarDate(ticketMessageExpiresOn)) return null;
-      saveBusinessInfo.run(name, address, phone, email, shortDescription, ticketMessage, ticketMessageExpiresOn ?? null);
+      const style = input.ticketMessageStyle;
+      if (style !== undefined && !['normal', 'bold', 'italic', 'bolditalic'].includes(style)) return null;
+      saveBusinessInfo.run(name, address, phone, email, shortDescription, ticketMessage, ticketMessageExpiresOn ?? null, style ?? null);
       return getBusinessInfo.get();
     },
     listBulkProducts(productCode) {
