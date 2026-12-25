@@ -62,7 +62,7 @@ test('records one sale across retries and validates fractional line totals', () 
     const summaries = catalog.listSales();
     assert.equal(summaries.length, 1);
     assert.deepEqual({ ...summaries[0], createdAt: undefined }, {
-      id: sale.id, createdAt: undefined, totalCents: 302, itemCount: 1, canceledAt: null, paymentMethod: null, cardCharge: null, productSummary: '1.5 Cable', coupons: [],
+      id: sale.id, createdAt: undefined, totalCents: 302, itemCount: 1, canceledAt: null, paymentMethod: null, cardCharge: null, productSummary: '1.5 Cable', coupons: [], recordedBy: null, commissionCents: null, commissionStatus: null,
     });
     assert.ok(Number.isFinite(Date.parse(summaries[0].createdAt)));
     const { cancellationCode } = catalog.getSaleTicket(sale.id);
@@ -126,18 +126,64 @@ test('records mixed payments and applies fees and change to the relevant portion
     catalog.saveCardCharge(settings);
     assert.equal(catalog.recordSale(requestId, items, null, null, settings, [], 299, split).status, 'invalid');
     assert.equal(catalog.recordSale(requestId, items, null, null, settings, [], 500, { ...split, transfer: 199 }).status, 'invalid');
-    const sale = catalog.recordSale(requestId, items, null, null, settings, [], 500, split);
+    const sale = catalog.recordSale(requestId, items, null, null, settings, [], 500, split, 'Cajero', 750);
     assert.equal(sale.status, 'saved');
     const summary = catalog.listSales()[0];
     assert.equal(summary.totalCents, 1025);
     assert.deepEqual(summary.splitPayment, split);
+    assert.equal(summary.recordedBy, 'Cajero');
+    assert.equal(summary.commissionCents, 75);
+    assert.equal(summary.commissionStatus, 'waiting');
+    assert.equal(catalog.markSaleCommissionPaid(sale.id), false);
     const ticket = catalog.getSaleTicket(sale.id);
     assert.deepEqual(ticket.splitPayment, split);
     assert.equal(ticket.cashReceivedCents, 500);
     assert.equal(ticket.cardCharge.cents, 25);
-    assert.deepEqual(catalog.recordSale(requestId, items, null, null, settings, [], 500, split), sale);
+    assert.deepEqual(catalog.recordSale(requestId, items, null, null, settings, [], 500, split, 'Cajero'), sale);
+    assert.equal(catalog.recordSale(requestId, items, null, null, settings, [], 500, split, 'Otro').status, 'invalid');
     assert.equal(catalog.recordSale(requestId, items, null, null, settings, [], 500, { ...split, cash: 350, transfer: 150 }).status, 'invalid');
   } finally {
     catalog.close();
+  }
+});
+
+test('confirms commissions only after the cancellation window and pays them once', () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { mkdtempSync, unlinkSync, rmdirSync } = require('node:fs');
+  const { tmpdir } = require('node:os');
+  const { join } = require('node:path');
+  const directory = mkdtempSync(join(tmpdir(), 'market-commission-'));
+  const filename = join(directory, 'sales.sqlite');
+  let catalog;
+  try {
+    catalog = openCatalog(filename);
+    const items = [{ name: 'Cable', quantity: 1, cents: 1000, totalCents: 1000 }];
+    const sale = () => catalog.recordSale(randomUUID(), items, null, null, null, [], null, null, 'Cajero', 500).id;
+    const mature = sale();
+    const canceled = sale();
+    const waiting = sale();
+    const db = new DatabaseSync(filename);
+    try {
+      const old = new Date(Date.now() - 16 * 86_400_000).toISOString();
+      db.prepare('UPDATE sales SET created_at = ? WHERE id = ?').run(old, mature);
+      db.prepare('UPDATE sales SET created_at = ?, canceled_at = ? WHERE id = ?').run(old, old, canceled);
+      db.prepare('UPDATE sales SET created_at = ? WHERE id = ?').run(new Date(Date.now() - 15 * 86_400_000).toISOString(), waiting);
+    } finally {
+      db.close();
+    }
+
+    assert.equal(catalog.markSaleCommissionPaid(canceled), false);
+    assert.equal(catalog.markSaleCommissionPaid(waiting), false);
+    const statuses = new Map(catalog.listSales().map(({ id, commissionStatus }) => [id, commissionStatus]));
+    assert.equal(statuses.get(canceled), 'waiting');
+    assert.equal(statuses.get(waiting), 'waiting');
+    assert.equal(statuses.get(mature), 'confirmed');
+    assert.equal(catalog.markSaleCommissionPaid(mature), true);
+    assert.equal(catalog.markSaleCommissionPaid(mature), false);
+    assert.equal(catalog.listSales().find(({ id }) => id === mature).commissionStatus, 'paid');
+  } finally {
+    catalog?.close();
+    unlinkSync(filename);
+    rmdirSync(directory);
   }
 });

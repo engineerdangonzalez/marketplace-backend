@@ -12,7 +12,7 @@ const catalogOperations = [
   'listQuotationItems', 'setQuotationItemCost', 'addQuotationItem', 'addManualQuotationItem', 'updateManualQuotationItem', 'promoteManualQuotationItem', 'updateQuotationItem', 'deleteQuotationItem', 'setQuotationItemReviewed',
   'listKits', 'findKitByBarcode', 'createKit', 'renameKit', 'setKitCoupon', 'deleteKit', 'listKitProducts', 'addKitProduct', 'addKitBulkProduct', 'saveKitManualProduct', 'updateKitProduct', 'removeKitProduct',
   'listSuppliers', 'saveSupplier', 'deleteSupplier', 'listSupplierProducts', 'importSupplierProducts', 'saveSupplierProduct', 'copyProductPurchasePrice', 'copySupplierPurchasePrices', 'deleteSupplierProduct',
-  'listCoupons', 'createCoupon', 'updateCouponLimits', 'deleteCoupon', 'getCardCharge', 'saveCardCharge', 'listSales', 'recordSale', 'getSaleTicket', 'cancelSale', 'deleteSale',
+  'listCoupons', 'createCoupon', 'updateCouponLimits', 'deleteCoupon', 'getCardCharge', 'saveCardCharge', 'listSales', 'markSaleCommissionPaid', 'recordSale', 'getSaleTicket', 'cancelSale', 'deleteSale',
   'listQuotations', 'saveQuotation', 'deleteQuotation',
   'listBrands', 'saveBrand', 'deleteBrand', 'listCategories', 'saveCategory', 'deleteCategory',
   'updateProducts', 'importProducts', 'listProductPhotos', 'listProducts',
@@ -72,6 +72,18 @@ function createCatalogServer(catalog, token, tls) {
     }
 
     try {
+      if (operation === 'recordSale') {
+        const username = request.headers['x-marketplace-user'] ?? null;
+        if (username !== null && !/^[A-Za-z0-9_.-]{3,40}$/.test(username)) {
+          return reply(400, { error: 'Usuario de la venta inválido.' });
+        }
+        const rate = request.headers['x-marketplace-commission-bps'] ?? '0';
+        if (!/^\d{1,5}$/.test(rate) || Number(rate) > 10000) {
+          return reply(400, { error: 'Comisión de la venta inválida.' });
+        }
+        const saleArgs = Array.from({ length: 8 }, (_, index) => args[index]);
+        return reply(200, { result: catalog.recordSale(...saleArgs, username, Number(rate)) });
+      }
       return reply(200, { result: catalog[operation](...args) });
     } catch {
       return reply(500, { error: 'No se pudo completar la operación.' });
