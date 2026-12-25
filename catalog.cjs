@@ -590,6 +590,9 @@ function openCatalog(filename) {
     if (!db.prepare('PRAGMA table_info(business_info)').all().some(({ name }) => name === 'ticket_message_expires_on')) {
       db.exec("ALTER TABLE business_info ADD COLUMN ticket_message_expires_on TEXT NOT NULL DEFAULT ''");
     }
+    if (!db.prepare('PRAGMA table_info(sales)').all().some(({ name }) => name === 'payments_json')) {
+      db.exec('ALTER TABLE sales ADD COLUMN payments_json TEXT');
+    }
     if (!db.prepare('PRAGMA table_info(sales)').all().some(({ name }) => name === 'cash_received_cents')) {
       db.exec('ALTER TABLE sales ADD COLUMN cash_received_cents INTEGER CHECK (cash_received_cents >= 0)');
     }
@@ -716,7 +719,7 @@ function openCatalog(filename) {
   const removeCardCharge = db.prepare('DELETE FROM card_charge_settings WHERE id = 1');
 
   const listSales = db.prepare(`
-    SELECT id, created_at AS createdAt, total_cents AS totalCents, item_count AS itemCount, canceled_at AS canceledAt, payment_method AS paymentMethod, items_json AS itemsJson, card_charge_json AS chargeJson, coupons_json AS couponsJson
+    SELECT id, created_at AS createdAt, total_cents AS totalCents, item_count AS itemCount, canceled_at AS canceledAt, payment_method AS paymentMethod, items_json AS itemsJson, card_charge_json AS chargeJson, coupons_json AS couponsJson, payments_json AS paymentsJson
     FROM sales WHERE deleted_at IS NULL ORDER BY id DESC
   `);
   const saleRequest = db.prepare('SELECT request_id AS requestId, created_at AS createdAt FROM sales WHERE id = ? AND deleted_at IS NULL');
@@ -732,14 +735,14 @@ function openCatalog(filename) {
     UPDATE sales SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND deleted_at IS NULL
   `);
   const insertSale = db.prepare(`
-    INSERT INTO sales (request_id, total_cents, item_count, items_json, ticket_business_json, ticket_pdf_base64, payment_method, card_charge_json, coupons_json, cash_received_cents) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO sales (request_id, total_cents, item_count, items_json, ticket_business_json, ticket_pdf_base64, payment_method, card_charge_json, coupons_json, cash_received_cents, payments_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(request_id) DO NOTHING
   `);
   const getSaleTicket = db.prepare(`
-    SELECT id, request_id AS requestId, created_at AS createdAt, items_json AS itemsJson, ticket_business_json AS businessJson, ticket_pdf_base64 AS pdfBase64, payment_method AS paymentMethod, card_charge_json AS chargeJson, coupons_json AS couponsJson, cash_received_cents AS cashReceivedCents
+    SELECT id, request_id AS requestId, created_at AS createdAt, items_json AS itemsJson, ticket_business_json AS businessJson, ticket_pdf_base64 AS pdfBase64, payment_method AS paymentMethod, card_charge_json AS chargeJson, coupons_json AS couponsJson, cash_received_cents AS cashReceivedCents, payments_json AS paymentsJson
     FROM sales WHERE id = ? AND deleted_at IS NULL
   `);
-  const getSaleByRequest = db.prepare('SELECT id, items_json AS itemsJson, payment_method AS paymentMethod, card_charge_json AS chargeJson, coupons_json AS couponsJson, cash_received_cents AS cashReceivedCents FROM sales WHERE request_id = ?');
+  const getSaleByRequest = db.prepare('SELECT id, items_json AS itemsJson, payment_method AS paymentMethod, card_charge_json AS chargeJson, coupons_json AS couponsJson, cash_received_cents AS cashReceivedCents, payments_json AS paymentsJson FROM sales WHERE request_id = ?');
 
   const kitColumns = 'id, name, coupon_id AS couponId, barcode';
   const listKits = db.prepare('SELECT ' + kitColumns + ' FROM kits ORDER BY name COLLATE NOCASE, id');
@@ -1418,7 +1421,7 @@ function openCatalog(filename) {
       return true;
     },
     listSales() {
-      return listSales.all().map(({ itemsJson, chargeJson, couponsJson, ...sale }) => {
+      return listSales.all().map(({ itemsJson, chargeJson, couponsJson, paymentsJson, ...sale }) => {
         const names = JSON.parse(itemsJson).map(({ name, quantity }) =>
           quantity + ' ' + (name.trim().replace(/\s+/g, ' ') || 'Producto sin nombre'));
         const characters = Array.from(names.join(', '));
@@ -1428,6 +1431,7 @@ function openCatalog(filename) {
         return {
           ...sale, productSummary, cardCharge: chargeJson ? JSON.parse(chargeJson) : null,
           coupons: JSON.parse(couponsJson ?? '[]'),
+          ...(paymentsJson && { splitPayment: JSON.parse(paymentsJson) }),
         };
       });
     },
@@ -1460,11 +1464,24 @@ function openCatalog(filename) {
         id: sale.id, cancellationCode: cancellationCode(sale.requestId), paymentMethod: sale.paymentMethod, pdfBase64: sale.pdfBase64, createdAt: sale.createdAt, items: JSON.parse(sale.itemsJson),
         cardCharge: sale.chargeJson ? JSON.parse(sale.chargeJson) : null,
         coupons: JSON.parse(sale.couponsJson ?? '[]'), cashReceivedCents: sale.cashReceivedCents,
+        ...(sale.paymentsJson && { splitPayment: JSON.parse(sale.paymentsJson) }),
         business: sale.businessJson === null ? (getBusinessInfo.get() ?? null) : JSON.parse(sale.businessJson),
       };
     },
-    recordSale(requestId, items, pdfBase64 = null, paymentMethod = null, expectedCharge = null, coupons = [], cashReceivedCents = null) {
-      if (cashReceivedCents !== null && (paymentMethod !== 'cash' || !Number.isSafeInteger(cashReceivedCents) || cashReceivedCents < 0)) {
+    recordSale(requestId, items, pdfBase64 = null, paymentMethod = null, expectedCharge = null, coupons = [], cashReceivedCents = null, splitPayment = null) {
+      let paymentsJson = null;
+      if (splitPayment !== null) {
+        const { cash, card, transfer } = splitPayment;
+        const amounts = [cash, card, transfer];
+        if (paymentMethod !== null || amounts.some((amount) => !Number.isSafeInteger(amount) || amount < 0) ||
+            amounts.filter((amount) => amount > 0).length < 2 ||
+            (cash > 0 ? cashReceivedCents === null || cashReceivedCents < cash : cashReceivedCents !== null)) {
+          return { status: 'invalid' };
+        }
+        paymentsJson = JSON.stringify({ cash, card, transfer });
+      }
+
+      if (cashReceivedCents !== null && ((paymentMethod !== 'cash' && splitPayment === null) || !Number.isSafeInteger(cashReceivedCents) || cashReceivedCents < 0)) {
         return { status: 'invalid' };
       }
       if (!Array.isArray(coupons) || coupons.some((coupon) => !coupon || !Number.isSafeInteger(coupon.id) ||
@@ -1563,23 +1580,25 @@ function openCatalog(filename) {
         const discountRate = Math.min(10000, saleCoupons.reduce((sum, coupon) => sum + coupon.basisPoints, 0));
         totalCents -= Number((BigInt(totalCents) * BigInt(discountRate) + 5000n) / 10000n);
         if (currentCoupons.length && totalCents === 0 && paymentMethod !== null) return { status: 'invalid' };
+        const cardBase = splitPayment?.card ?? totalCents;
+        if (splitPayment && splitPayment.cash + splitPayment.card + splitPayment.transfer !== totalCents) return { status: 'invalid' };
         const recordedCharge = existing?.chargeJson ? JSON.parse(existing.chargeJson) : null;
-        const settings = existing ? recordedCharge : paymentMethod === 'card' ? getCardCharge.get() ?? null : null;
+        const settings = existing ? recordedCharge : (paymentMethod === 'card' || splitPayment?.card > 0) ? getCardCharge.get() ?? null : null;
         if (settings ? (!expectedCharge || settings.name !== expectedCharge.name ||
             settings.basisPoints !== expectedCharge.basisPoints || settings.payer !== expectedCharge.payer) : expectedCharge !== null) {
           return { status: 'charge-changed' };
         }
         if (existing) return existing.itemsJson === itemsJson && existing.paymentMethod === paymentMethod &&
-          existing.cashReceivedCents === cashReceivedCents
+          existing.cashReceivedCents === cashReceivedCents && existing.paymentsJson === paymentsJson
           ? { status: 'saved', id: existing.id } : { status: 'invalid' };
 
-        const chargeCents = settings ? Number((BigInt(totalCents) * BigInt(settings.basisPoints) + 5000n) / 10000n) : 0;
+        const chargeCents = settings ? Number((BigInt(cardBase) * BigInt(settings.basisPoints) + 5000n) / 10000n) : 0;
         const adjustedTotal = totalCents + (settings?.payer === 'business' ? -chargeCents : chargeCents);
-        if (!Number.isSafeInteger(adjustedTotal) || (cashReceivedCents !== null && cashReceivedCents < adjustedTotal)) return { status: 'invalid' };
+        if (!Number.isSafeInteger(adjustedTotal) || (cashReceivedCents !== null && cashReceivedCents < (splitPayment?.cash ?? adjustedTotal))) return { status: 'invalid' };
         const chargeJson = settings ? JSON.stringify({ ...settings, cents: chargeCents }) : null;
         insertSale.run(requestId, adjustedTotal, lines.length, itemsJson,
           JSON.stringify(getBusinessInfo.get() ?? null), pdfBase64, paymentMethod, chargeJson, coupons.length ? JSON.stringify(currentCoupons.map(({ id, code, basisPoints, stackable, kitId }) => ({ id, code, basisPoints, stackable: Boolean(stackable), kitId }))) : null,
-          cashReceivedCents);
+          cashReceivedCents, paymentsJson);
         return { status: 'saved', id: getSaleByRequest.get(requestId).id };
       });
 

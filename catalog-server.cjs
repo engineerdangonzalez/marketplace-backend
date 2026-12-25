@@ -64,7 +64,7 @@ function createCatalogServer(catalog, token, tls) {
     }
 
     const { operation, args } = payload ?? {};
-    if (!operations.has(operation) || !Array.isArray(args) || args.length > (operation === 'recordSale' ? 7 : operation === 'createCoupon' ? 5 : 4)) {
+    if (!operations.has(operation) || !Array.isArray(args) || args.length > (operation === 'recordSale' ? 8 : operation === 'createCoupon' ? 5 : 4)) {
       return reply(400, { error: 'Operación inválida.' });
     }
     if (operation === 'saveProduct' && args[1] !== null && !/^[a-f0-9]{64}$/.test(args[2] ?? '')) {

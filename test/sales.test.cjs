@@ -115,3 +115,29 @@ test('applies the configured card charge and keeps the original charge on retrie
     catalog.close();
   }
 });
+
+test('records mixed payments and applies fees and change to the relevant portions', () => {
+  const catalog = openCatalog(':memory:');
+  try {
+    const items = [{ name: 'Cable', quantity: 1, cents: 1000, totalCents: 1000 }];
+    const settings = { name: 'Tarjeta', basisPoints: 500, payer: 'customer' };
+    const split = { cash: 300, card: 500, transfer: 200 };
+    const requestId = randomUUID();
+    catalog.saveCardCharge(settings);
+    assert.equal(catalog.recordSale(requestId, items, null, null, settings, [], 299, split).status, 'invalid');
+    assert.equal(catalog.recordSale(requestId, items, null, null, settings, [], 500, { ...split, transfer: 199 }).status, 'invalid');
+    const sale = catalog.recordSale(requestId, items, null, null, settings, [], 500, split);
+    assert.equal(sale.status, 'saved');
+    const summary = catalog.listSales()[0];
+    assert.equal(summary.totalCents, 1025);
+    assert.deepEqual(summary.splitPayment, split);
+    const ticket = catalog.getSaleTicket(sale.id);
+    assert.deepEqual(ticket.splitPayment, split);
+    assert.equal(ticket.cashReceivedCents, 500);
+    assert.equal(ticket.cardCharge.cents, 25);
+    assert.deepEqual(catalog.recordSale(requestId, items, null, null, settings, [], 500, split), sale);
+    assert.equal(catalog.recordSale(requestId, items, null, null, settings, [], 500, { ...split, cash: 350, transfer: 150 }).status, 'invalid');
+  } finally {
+    catalog.close();
+  }
+});
