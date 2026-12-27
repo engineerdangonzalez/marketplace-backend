@@ -600,7 +600,10 @@ function openCatalog(filename) {
       paid_at TEXT
     ) STRICT;
     INSERT OR IGNORE INTO sale_commissions (sale_id, amount_cents)
-      SELECT id, commission_cents FROM sales WHERE commission_cents IS NOT NULL;`);
+      SELECT id, commission_cents FROM sales WHERE commission_cents > 0;`);
+    if (!db.prepare('PRAGMA table_info(sale_commissions)').all().some(({ name }) => name === 'payment_method')) {
+      db.exec("ALTER TABLE sale_commissions ADD COLUMN payment_method TEXT CHECK (payment_method IN ('cash', 'card', 'transfer'))");
+    }
     if (!db.prepare('PRAGMA table_info(sales)').all().some(({ name }) => name === 'recorded_by')) {
       db.exec('ALTER TABLE sales ADD COLUMN recorded_by TEXT');
     }
@@ -734,23 +737,29 @@ function openCatalog(filename) {
 
   const listSales = db.prepare(`
     SELECT sales.id, created_at AS createdAt, total_cents AS totalCents, item_count AS itemCount,
-      canceled_at AS canceledAt, payment_method AS paymentMethod, items_json AS itemsJson,
+      canceled_at AS canceledAt, sales.payment_method AS paymentMethod, items_json AS itemsJson,
       card_charge_json AS chargeJson, coupons_json AS couponsJson, payments_json AS paymentsJson,
-      recorded_by AS recordedBy, sale_commissions.amount_cents AS commissionCents, sale_commissions.status AS commissionStatus
-    FROM sales LEFT JOIN sale_commissions ON sale_commissions.sale_id = sales.id
+      recorded_by AS recordedBy, sale_commissions.amount_cents AS commissionCents, sale_commissions.status AS commissionStatus,
+      sale_commissions.payment_method AS commissionPaymentMethod
+    FROM sales LEFT JOIN sale_commissions ON sale_commissions.sale_id = sales.id AND sale_commissions.amount_cents > 0
     WHERE deleted_at IS NULL ORDER BY sales.id DESC
   `);
   const insertSaleCommission = db.prepare('INSERT INTO sale_commissions (sale_id, amount_cents) VALUES (?, ?)');
   const pendingSaleCommissions = db.prepare(`
     SELECT sales.id, sales.created_at AS createdAt FROM sale_commissions
     JOIN sales ON sales.id = sale_commissions.sale_id
-    WHERE status = 'waiting' AND deleted_at IS NULL AND canceled_at IS NULL
+    WHERE status = 'waiting' AND amount_cents > 0 AND deleted_at IS NULL AND canceled_at IS NULL
   `);
   const confirmSaleCommission = db.prepare("UPDATE sale_commissions SET status = 'confirmed' WHERE sale_id = ? AND status = 'waiting'");
-  const paySaleCommission = db.prepare(`
-    UPDATE sale_commissions SET status = 'paid', paid_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
-    WHERE sale_id = ? AND status = 'confirmed'
-      AND EXISTS (SELECT 1 FROM sales WHERE sales.id = sale_commissions.sale_id AND canceled_at IS NULL AND deleted_at IS NULL)
+  const paySaleCommissions = db.prepare(`
+    WITH eligible AS MATERIALIZED (
+      SELECT sale_id FROM sale_commissions JOIN sales ON sales.id = sale_id
+      WHERE sale_id IN (SELECT value FROM json_each(?))
+        AND sale_commissions.status = 'confirmed' AND amount_cents > 0
+        AND canceled_at IS NULL AND deleted_at IS NULL
+    )
+    UPDATE sale_commissions SET status = 'paid', payment_method = ?, paid_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE sale_id IN (SELECT sale_id FROM eligible) AND (SELECT count(*) FROM eligible) = ?
   `);
   const saleRequest = db.prepare('SELECT request_id AS requestId, created_at AS createdAt FROM sales WHERE id = ? AND deleted_at IS NULL');
   const saleDay = new Intl.DateTimeFormat('sv-SE', {
@@ -1460,11 +1469,13 @@ function openCatalog(filename) {
       saveCardCharge.run(settings.name.trim(), settings.basisPoints, settings.payer);
       return true;
     },
-    markSaleCommissionPaid(id) {
-      if (!Number.isSafeInteger(id) || id < 1) return false;
+    markSaleCommissionPaid(id, paymentMethod = 'cash') {
+      const ids = Array.isArray(id) ? id : [id];
+      if (!ids.length || ids.some((saleId) => !Number.isSafeInteger(saleId) || saleId < 1) ||
+          !['cash', 'card', 'transfer'].includes(paymentMethod)) return false;
       return transaction(() => {
         confirmMatureCommissions();
-        return paySaleCommission.run(id).changes === 1;
+        return paySaleCommissions.run(JSON.stringify(ids), paymentMethod, ids.length).changes === ids.length;
       });
     },
     listSales() {
@@ -1645,7 +1656,7 @@ function openCatalog(filename) {
         const adjustedTotal = totalCents + (settings?.payer === 'business' ? -chargeCents : chargeCents);
         if (!Number.isSafeInteger(adjustedTotal) || (cashReceivedCents !== null && cashReceivedCents < (splitPayment?.cash ?? adjustedTotal))) return { status: 'invalid' };
         const chargeJson = settings ? JSON.stringify({ ...settings, cents: chargeCents }) : null;
-        const commissionCents = recordedBy === null ? null : Number((BigInt(totalCents) * BigInt(commissionBps) + 5000n) / 10000n);
+        const commissionCents = recordedBy === null ? null : Number((BigInt(totalCents) * BigInt(commissionBps) + 5000n) / 10000n) || null;
         insertSale.run(requestId, adjustedTotal, lines.length, itemsJson,
           JSON.stringify(getBusinessInfo.get() ?? null), pdfBase64, paymentMethod, chargeJson, coupons.length ? JSON.stringify(currentCoupons.map(({ id, code, basisPoints, stackable, kitId }) => ({ id, code, basisPoints, stackable: Boolean(stackable), kitId }))) : null,
           cashReceivedCents, paymentsJson, recordedBy, commissionCents);

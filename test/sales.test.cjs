@@ -62,7 +62,7 @@ test('records one sale across retries and validates fractional line totals', () 
     const summaries = catalog.listSales();
     assert.equal(summaries.length, 1);
     assert.deepEqual({ ...summaries[0], createdAt: undefined }, {
-      id: sale.id, createdAt: undefined, totalCents: 302, itemCount: 1, canceledAt: null, paymentMethod: null, cardCharge: null, productSummary: '1.5 Cable', coupons: [], recordedBy: null, commissionCents: null, commissionStatus: null,
+      id: sale.id, createdAt: undefined, totalCents: 302, itemCount: 1, canceledAt: null, paymentMethod: null, cardCharge: null, productSummary: '1.5 Cable', coupons: [], recordedBy: null, commissionCents: null, commissionStatus: null, commissionPaymentMethod: null,
     });
     assert.ok(Number.isFinite(Date.parse(summaries[0].createdAt)));
     const { cancellationCode } = catalog.getSaleTicket(sale.id);
@@ -178,12 +178,31 @@ test('confirms commissions only after the cancellation window and pays them once
     assert.equal(statuses.get(canceled), 'waiting');
     assert.equal(statuses.get(waiting), 'waiting');
     assert.equal(statuses.get(mature), 'confirmed');
-    assert.equal(catalog.markSaleCommissionPaid(mature), true);
+    assert.equal(catalog.markSaleCommissionPaid([mature, waiting], 'transfer'), false);
+    assert.equal(catalog.markSaleCommissionPaid([mature], 'transfer'), true);
+    assert.equal(catalog.listSales().find((sale) => sale.id === mature).commissionPaymentMethod, 'transfer');
     assert.equal(catalog.markSaleCommissionPaid(mature), false);
     assert.equal(catalog.listSales().find(({ id }) => id === mature).commissionStatus, 'paid');
   } finally {
     catalog?.close();
     unlinkSync(filename);
     rmdirSync(directory);
+  }
+});
+
+test('zero commission amounts have no payable commission', () => {
+  const catalog = openCatalog(':memory:');
+  try {
+    const items = [{ name: 'Cable', quantity: 1, cents: 100, totalCents: 100 }];
+    for (const rate of [0, 1]) {
+      assert.equal(catalog.recordSale(randomUUID(), items, null, null, null, [], null, null, 'Admin', rate).status, 'saved');
+    }
+    for (const sale of catalog.listSales()) {
+      assert.equal(sale.commissionCents, null);
+      assert.equal(sale.commissionStatus, null);
+      assert.equal(catalog.markSaleCommissionPaid(sale.id), false);
+    }
+  } finally {
+    catalog.close();
   }
 });
