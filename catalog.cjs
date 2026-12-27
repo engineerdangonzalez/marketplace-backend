@@ -928,7 +928,13 @@ function openCatalog(filename) {
   }
 
   const updateQuotationItem = db.prepare('UPDATE quotation_items SET quantity = ? WHERE quotation_id = ? AND id = ? AND reviewed = 0');
-  const setQuotationItemReviewed = db.prepare('UPDATE quotation_items SET reviewed = ? WHERE quotation_id = ? AND id = ? AND quantity = ?');
+  const setQuotationItemReviewed = db.prepare(`
+    UPDATE quotation_items SET reviewed = ?
+    WHERE quotation_id = ? AND id = ? AND quantity = ?
+      AND (? = 0 OR COALESCE(
+        (SELECT buy_price_cents FROM products WHERE id = quotation_items.product_id), manual_cost_cents
+      ) IS NOT NULL)
+  `);
   const deleteQuotationItem = db.prepare('DELETE FROM quotation_items WHERE quotation_id = ? AND id = ? AND reviewed = 0');
 
   const summaryColumns = 'code, CASE WHEN item_code_missing = 0 THEN code END AS itemCode, secondary_code AS secondaryCode, barcode, barcode_format AS barcodeFormat, description, name, brand_id AS brandId, (SELECT name FROM brands WHERE id = products.brand_id) AS brand, category_id AS categoryId, (SELECT name FROM categories WHERE id = products.category_id) AS category, size, price_cents AS priceCents, buy_price_cents AS buyPriceCents, offer_price_cents AS offerPriceCents, offer_enabled AS offerEnabled, offer_ends_on AS offerEndsOn, stock, unit, content';
@@ -1314,7 +1320,7 @@ function openCatalog(filename) {
     setQuotationItemReviewed(quotationId, id, quantity, reviewed) {
       return Number.isSafeInteger(quotationId) && Number.isSafeInteger(id) &&
         Number.isSafeInteger(quantity) && quantity > 0 && typeof reviewed === 'boolean' &&
-        setQuotationItemReviewed.run(Number(reviewed), quotationId, id, quantity).changes > 0;
+        setQuotationItemReviewed.run(Number(reviewed), quotationId, id, quantity, Number(reviewed)).changes > 0;
     },
     updateQuotationItem(quotationId, id, quantity) {
       return Number.isSafeInteger(quotationId) && Number.isSafeInteger(id) &&
