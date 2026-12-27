@@ -378,6 +378,9 @@ function openCatalog(filename) {
     if (!db.prepare('PRAGMA table_info(quotation_items)').all().some(({ name }) => name === 'reviewed')) {
       db.exec('ALTER TABLE quotation_items ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0 CHECK (reviewed IN (0, 1))');
     }
+    if (!db.prepare('PRAGMA table_info(products)').all().some(({ name }) => name === 'variable_price')) {
+      db.exec('ALTER TABLE products ADD COLUMN variable_price INTEGER NOT NULL DEFAULT 0 CHECK (variable_price IN (0, 1))');
+    }
     if (!db.prepare('PRAGMA table_info(products)').all().some(({ name }) => name === 'id')) {
       db.exec(`
         ALTER TABLE products ADD COLUMN id TEXT;
@@ -670,7 +673,7 @@ function openCatalog(filename) {
   const bulkProductColumns = `
     SELECT v.id, v.product_code AS productCode,
       CASE WHEN p.item_code_missing = 0 THEN p.code END AS itemCode, p.name,
-      v.unit, v.unit_price_cents AS unitPriceCents, v.granel_name AS granelName, v.barcode
+      v.unit, v.unit_price_cents AS unitPriceCents, v.granel_name AS granelName, v.barcode, p.variable_price AS variablePrice
     FROM bulk_product_variants v JOIN products p ON p.code = v.product_code
   `;
   const listBulkProducts = db.prepare(bulkProductColumns + ' ORDER BY v.id DESC');
@@ -791,6 +794,19 @@ function openCatalog(filename) {
     SELECT id, request_id AS requestId, created_at AS createdAt, items_json AS itemsJson, ticket_business_json AS businessJson, ticket_pdf_base64 AS pdfBase64, payment_method AS paymentMethod, card_charge_json AS chargeJson, coupons_json AS couponsJson, cash_received_cents AS cashReceivedCents, payments_json AS paymentsJson, recorded_by AS recordedBy, commission_cents AS commissionCents
     FROM sales WHERE id = ? AND deleted_at IS NULL
   `);
+  const saleProductById = db.prepare('SELECT variable_price AS variablePrice, price_cents AS priceCents FROM products WHERE id = ?');
+  const saleProductByCode = db.prepare(`
+    SELECT variable_price AS variablePrice FROM products
+    WHERE code = ? COLLATE NOCASE OR barcode = ? COLLATE NOCASE
+  `);
+  const saleBulkById = db.prepare(`
+    SELECT p.variable_price AS variablePrice FROM bulk_product_variants v JOIN products p ON p.code = v.product_code
+    WHERE v.id = ?
+  `);
+  const saleBulkByBarcode = db.prepare(`
+    SELECT p.variable_price AS variablePrice FROM bulk_product_variants v JOIN products p ON p.code = v.product_code
+    WHERE v.barcode = ? COLLATE NOCASE
+  `);
   const getSaleByRequest = db.prepare('SELECT id, items_json AS itemsJson, payment_method AS paymentMethod, card_charge_json AS chargeJson, coupons_json AS couponsJson, cash_received_cents AS cashReceivedCents, payments_json AS paymentsJson, recorded_by AS recordedBy FROM sales WHERE request_id = ?');
 
   const kitColumns = 'id, name, coupon_id AS couponId, barcode';
@@ -806,15 +822,15 @@ function openCatalog(filename) {
   const removeKitProduct = db.prepare('DELETE FROM kit_products WHERE kit_id = ? AND product_id = ?');
   const listKitProducts = db.prepare(`
     SELECT p.id AS productId, CASE WHEN p.item_code_missing = 0 THEN p.code END AS itemCode,
-      p.name, p.unit, kp.quantity, 0 AS manual, NULL AS priceCents, NULL AS bulkVariantId
+      p.name, p.unit, kp.quantity, 0 AS manual, NULL AS priceCents, NULL AS bulkVariantId, p.variable_price AS variablePrice
     FROM kit_products kp JOIN products p ON p.id = kp.product_id
     WHERE kp.kit_id = $kitId
     UNION ALL
-    SELECT id, item_code, name, unit, quantity, 1, price_cents, NULL
+    SELECT id, item_code, name, unit, quantity, 1, price_cents, NULL, 0
     FROM kit_manual_products WHERE kit_id = $kitId
     UNION ALL
     SELECT 'bulk:' || b.id, COALESCE(b.barcode, CASE WHEN p.item_code_missing = 0 THEN p.code END),
-      COALESCE(NULLIF(b.granel_name, ''), p.name), b.unit, kb.quantity_milli / 1000.0, 0, b.unit_price_cents, b.id
+      COALESCE(NULLIF(b.granel_name, ''), p.name), b.unit, kb.quantity_milli / 1000.0, 0, b.unit_price_cents, b.id, p.variable_price
     FROM kit_bulk_products kb JOIN bulk_product_variants b ON b.id = kb.variant_id
     JOIN products p ON p.code = b.product_code WHERE kb.kit_id = $kitId
     ORDER BY name COLLATE NOCASE, productId
@@ -937,7 +953,7 @@ function openCatalog(filename) {
   `);
   const deleteQuotationItem = db.prepare('DELETE FROM quotation_items WHERE quotation_id = ? AND id = ? AND reviewed = 0');
 
-  const summaryColumns = 'code, CASE WHEN item_code_missing = 0 THEN code END AS itemCode, secondary_code AS secondaryCode, barcode, barcode_format AS barcodeFormat, description, name, brand_id AS brandId, (SELECT name FROM brands WHERE id = products.brand_id) AS brand, category_id AS categoryId, (SELECT name FROM categories WHERE id = products.category_id) AS category, size, price_cents AS priceCents, buy_price_cents AS buyPriceCents, offer_price_cents AS offerPriceCents, offer_enabled AS offerEnabled, offer_ends_on AS offerEndsOn, stock, unit, content';
+  const summaryColumns = 'code, CASE WHEN item_code_missing = 0 THEN code END AS itemCode, secondary_code AS secondaryCode, barcode, barcode_format AS barcodeFormat, description, name, brand_id AS brandId, (SELECT name FROM brands WHERE id = products.brand_id) AS brand, category_id AS categoryId, (SELECT name FROM categories WHERE id = products.category_id) AS category, size, price_cents AS priceCents, buy_price_cents AS buyPriceCents, offer_price_cents AS offerPriceCents, offer_enabled AS offerEnabled, offer_ends_on AS offerEndsOn, variable_price AS variablePrice, stock, unit, content';
   const columns = `${summaryColumns}, image_key AS imageKey`;
   const byCode = db.prepare(`SELECT ${columns} FROM products WHERE code = ?`);
   const secondaryCodeUsedByOther = db.prepare('SELECT 1 FROM products WHERE secondary_code COLLATE NOCASE = ? AND code IS NOT ? LIMIT 1');
@@ -968,17 +984,17 @@ function openCatalog(filename) {
   const list = db.prepare(`SELECT id, ${summaryColumns} FROM products ORDER BY code`);
 
   const insertProduct = db.prepare(`
-    INSERT INTO products (code, item_code_missing, secondary_code, barcode, barcode_format, description, name, brand_id, category_id, size, price_cents, buy_price_cents, offer_price_cents, offer_enabled, offer_ends_on, stock, unit, content, image_key)
-    VALUES (:code, :itemCodeMissing, :secondaryCode, :barcode, :barcodeFormat, :description, :name, :brandId, :categoryId, :size, :priceCents, :buyPriceCents, :offerPriceCents, :offerEnabled, :offerEndsOn, :stock, :unit, :content, :imageKey)
+    INSERT INTO products (code, item_code_missing, secondary_code, barcode, barcode_format, description, name, brand_id, category_id, size, price_cents, buy_price_cents, offer_price_cents, offer_enabled, offer_ends_on, variable_price, stock, unit, content, image_key)
+    VALUES (:code, :itemCodeMissing, :secondaryCode, :barcode, :barcodeFormat, :description, :name, :brandId, :categoryId, :size, :priceCents, :buyPriceCents, :offerPriceCents, :offerEnabled, :offerEndsOn, :variablePrice, :stock, :unit, :content, :imageKey)
     RETURNING ${columns}
   `);
 
   const copyProduct = db.prepare(`
     INSERT INTO products (code, name, secondary_code, description, brand_id, category_id, size,
-      price_cents, buy_price_cents, offer_price_cents, offer_enabled, offer_ends_on, stock, unit, content, image_key)
+      price_cents, buy_price_cents, offer_price_cents, offer_enabled, offer_ends_on, variable_price, stock, unit, content, image_key)
     SELECT ?, 'Copia de ' || coalesce(nullif(name, ''), 'Producto sin nombre'), secondary_code,
       description, brand_id, category_id, size, price_cents, buy_price_cents, offer_price_cents,
-      offer_enabled, offer_ends_on, stock, unit, content, image_key
+      offer_enabled, offer_ends_on, variable_price, stock, unit, content, image_key
     FROM products WHERE code = ? RETURNING code, name
   `);
 
@@ -987,7 +1003,7 @@ function openCatalog(filename) {
   const update = db.prepare(`
     UPDATE products SET code = :code, item_code_missing = :itemCodeMissing, secondary_code = :secondaryCode, barcode = :barcode, barcode_format = :barcodeFormat, description = :description, name = :name, brand_id = :brandId,
       category_id = :categoryId, size = :size, price_cents = :priceCents, buy_price_cents = :buyPriceCents,
-      offer_price_cents = :offerPriceCents, offer_enabled = :offerEnabled, offer_ends_on = :offerEndsOn, stock = :stock, unit = :unit, content = :content, image_key = :imageKey
+      offer_price_cents = :offerPriceCents, offer_enabled = :offerEnabled, offer_ends_on = :offerEndsOn, variable_price = :variablePrice, stock = :stock, unit = :unit, content = :content, image_key = :imageKey
     WHERE code = :originalCode RETURNING ${columns}
   `);
 
@@ -1108,10 +1124,13 @@ function openCatalog(filename) {
     if (codeTaken || barcodeTaken || secondaryCodeTaken) {
       return { status: 'duplicate', codeTaken, barcodeTaken, secondaryCodeTaken };
     }
-    const offerEnabled = input.offerEnabled ?? (existing?.offerEnabled === 1);
+    const variablePrice = input.variablePrice ?? (existing?.variablePrice === 1);
+    if (typeof variablePrice !== 'boolean') return { status: 'invalid' };
+    const requestedOffer = input.offerEnabled ?? (existing?.offerEnabled === 1);
+    const offerEnabled = !variablePrice && requestedOffer;
     const offerEndsOn = input.offerEndsOn === undefined ? existing?.offerEndsOn ?? null : input.offerEndsOn;
     const offerPrice = offerPriceCents === undefined ? existing?.offerPriceCents ?? null : offerPriceCents;
-    if (typeof offerEnabled !== 'boolean' || (offerEnabled && offerPrice === null) ||
+    if (typeof requestedOffer !== 'boolean' || (offerEnabled && offerPrice === null) ||
         (offerEndsOn !== null && !isCalendarDate(offerEndsOn))) return { status: 'invalid' };
     const imageKey = photo === undefined ? existing?.imageKey ?? null : photo;
     const barcodeFormat = barcode === null ? null : (input.barcodeFormat === undefined ? existing?.barcodeFormat ?? null : input.barcodeFormat);
@@ -1123,7 +1142,7 @@ function openCatalog(filename) {
       ...fields, unit, content, stock: input.stock ?? existing?.stock ?? 0, itemCodeMissing: Number(itemCodeMissing), barcode, brandId, categoryId, secondaryCode, description, barcodeFormat, size, imageKey,
       priceCents: priceCents === undefined ? existing?.priceCents ?? null : priceCents,
       buyPriceCents: buyPriceCents === undefined ? existing?.buyPriceCents ?? null : buyPriceCents,
-      offerPriceCents: offerPrice, offerEnabled: Number(offerEnabled), offerEndsOn,
+      offerPriceCents: offerPrice, offerEnabled: Number(offerEnabled), offerEndsOn, variablePrice: Number(variablePrice),
     };
     const product = existing ? update.get({ ...values, originalCode }) : insertProduct.get(values);
     return { status: 'saved', product: { ...product } };
@@ -1584,9 +1603,24 @@ function openCatalog(filename) {
       }
       if (!Number.isSafeInteger(totalCents)) return { status: 'invalid' };
 
-      const itemsJson = JSON.stringify(lines);
       return transaction(() => {
         const existing = getSaleByRequest.get(requestId);
+        const savedLines = existing ? JSON.parse(existing.itemsJson) : null;
+        for (const [index, line] of lines.entries()) {
+          const { productId, variablePrice } = items[index];
+          const code = line.code;
+          const bulk = typeof productId === 'string' && productId.startsWith('bulk:');
+          const manual = line.kitId !== undefined && line.productId.startsWith('manual:');
+          const product = !existing && !manual && typeof productId === 'string' && !bulk ? saleProductById.get(productId) : null;
+          const protectedPrice = existing ? savedLines[index]?.variablePrice : !manual && (
+            product?.variablePrice || (bulk && saleBulkById.get(Number(productId.slice(5)))?.variablePrice) ||
+            (code !== null && (saleProductByCode.all(code, code).some((match) => match.variablePrice) || saleBulkByBarcode.get(code)?.variablePrice))
+          );
+          if (!existing && ((coupons.length && Boolean(protectedPrice) !== Boolean(variablePrice)) ||
+              (product?.variablePrice && line.cents !== product.priceCents))) return { status: 'invalid' };
+          if (protectedPrice) line.variablePrice = true;
+        }
+        const itemsJson = JSON.stringify(lines);
         if (!existing && lines.some((line) => {
           if (line.productId?.startsWith('bulk:')) {
             const variantId = Number(line.productId.slice(5));
@@ -1620,6 +1654,9 @@ function openCatalog(filename) {
         if (!existing && currentCoupons.length) {
           const today = couponDayFormat.format(new Date());
           for (const coupon of currentCoupons) {
+            if (!lines.some((line) => !line.variablePrice && (coupon.kitId === undefined || line.kitId === coupon.kitId))) {
+              return { status: 'coupon-changed' };
+            }
             if (coupon.kitId !== undefined) {
               const kit = getKitCoupon.get(coupon.kitId);
               const expected = listKitProducts.all({ kitId: coupon.kitId });
@@ -1641,10 +1678,11 @@ function openCatalog(filename) {
         }
         for (const line of lines) {
           const coupon = currentCoupons.find(({ kitId }) => kitId !== undefined && kitId === line.kitId);
-          if (coupon) totalCents -= Number((BigInt(line.totalCents) * BigInt(coupon.basisPoints) + 5000n) / 10000n);
+          if (coupon && !line.variablePrice) totalCents -= Number((BigInt(line.totalCents) * BigInt(coupon.basisPoints) + 5000n) / 10000n);
         }
         const discountRate = Math.min(10000, saleCoupons.reduce((sum, coupon) => sum + coupon.basisPoints, 0));
-        totalCents -= Number((BigInt(totalCents) * BigInt(discountRate) + 5000n) / 10000n);
+        const excludedCents = lines.reduce((sum, line) => sum + (line.variablePrice ? line.totalCents : 0), 0);
+        totalCents -= Number((BigInt(totalCents - excludedCents) * BigInt(discountRate) + 5000n) / 10000n);
         if (currentCoupons.length && totalCents === 0 && paymentMethod !== null) return { status: 'invalid' };
         const cardBase = splitPayment?.card ?? totalCents;
         if (splitPayment && splitPayment.cash + splitPayment.card + splitPayment.transfer !== totalCents) return { status: 'invalid' };
@@ -1658,10 +1696,30 @@ function openCatalog(filename) {
           existing.cashReceivedCents === cashReceivedCents && existing.paymentsJson === paymentsJson
           ? { status: 'saved', id: existing.id } : { status: 'invalid' };
 
-        const chargeCents = settings ? Number((BigInt(cardBase) * BigInt(settings.basisPoints) + 5000n) / 10000n) : 0;
-        const adjustedTotal = totalCents + (settings?.payer === 'business' ? -chargeCents : chargeCents);
+        const rate = BigInt(settings?.basisPoints ?? 0);
+        const card = BigInt(cardBase);
+        const grossUp = settings?.payer === 'business' && excludedCents > 0;
+        if (grossUp && rate === 10000n) return { status: 'invalid' };
+
+        // Recover the fee on the variable-price share and on the surcharge itself.
+        const denominator = BigInt(totalCents) * (10000n - rate);
+        const surcharge = grossUp ? (card * BigInt(excludedCents) * rate + denominator / 2n) / denominator : 0n;
+        const terminalBase = card + surcharge;
+        const fee = (terminalBase * rate + 5000n) / 10000n;
+        const chargeCents = Number(fee);
+        const customerCents = settings?.payer === 'customer' ? chargeCents : Number(surcharge);
+        const businessCents = chargeCents - customerCents;
+        if (!Number.isSafeInteger(Number(terminalBase)) || !Number.isSafeInteger(totalCents + customerCents)) {
+          return { status: 'invalid' };
+        }
+        if (settings && (expectedCharge.customerCents !== undefined || expectedCharge.businessCents !== undefined ||
+            (settings.payer === 'business' && customerCents > 0)) &&
+            (expectedCharge.customerCents !== customerCents || expectedCharge.businessCents !== businessCents)) {
+          return { status: 'charge-changed' };
+        }
+        const adjustedTotal = totalCents + customerCents - businessCents;
         if (!Number.isSafeInteger(adjustedTotal) || (cashReceivedCents !== null && cashReceivedCents < (splitPayment?.cash ?? adjustedTotal))) return { status: 'invalid' };
-        const chargeJson = settings ? JSON.stringify({ ...settings, cents: chargeCents }) : null;
+        const chargeJson = settings ? JSON.stringify({ ...settings, cents: chargeCents, customerCents, businessCents }) : null;
         const commissionCents = recordedBy === null ? null : Number((BigInt(totalCents) * BigInt(commissionBps) + 5000n) / 10000n) || null;
         insertSale.run(requestId, adjustedTotal, lines.length, itemsJson,
           JSON.stringify(getBusinessInfo.get() ?? null), pdfBase64, paymentMethod, chargeJson, coupons.length ? JSON.stringify(currentCoupons.map(({ id, code, basisPoints, stackable, kitId }) => ({ id, code, basisPoints, stackable: Boolean(stackable), kitId }))) : null,
@@ -1770,7 +1828,7 @@ function openCatalog(filename) {
       return transaction(() => {
         const { count } = db.prepare('SELECT COUNT(*) AS count FROM products WHERE ' + where).get(targets);
         if (count !== expectedCount) return { status: 'stale' };
-        const eligible = values.offerEnabled === 1 ? where + ' AND offer_price_cents IS NOT NULL' : where;
+        const eligible = values.offerEnabled === 1 ? where + ' AND offer_price_cents IS NOT NULL AND variable_price = 0' : where;
         const assignments = patch.map(([field]) => [columns[field], ':' + field]);
         const set = assignments.map(([column, value]) => column + ' = ' + value).join(', ');
         const differs = assignments.map(([column, value]) => column + ' IS NOT (' + value + ')').join(' OR ');
