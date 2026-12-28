@@ -14,7 +14,7 @@ const catalogOperations = [
   'listSuppliers', 'saveSupplier', 'deleteSupplier', 'listSupplierProducts', 'importSupplierProducts', 'saveSupplierProduct', 'copyProductPurchasePrice', 'copySupplierPurchasePrices', 'deleteSupplierProduct',
   'listCoupons', 'createCoupon', 'updateCouponLimits', 'deleteCoupon', 'getCardCharge', 'saveCardCharge', 'listSales', 'markSaleCommissionPaid', 'recordSale', 'getSaleTicket', 'cancelSale', 'deleteSale',
   'listQuotations', 'saveQuotation', 'deleteQuotation',
-  'listBrands', 'saveBrand', 'deleteBrand', 'listCategories', 'saveCategory', 'deleteCategory',
+  'listBrands', 'saveBrand', 'deleteBrand', 'listCategories', 'saveCategory', 'deleteCategory', 'listUnits', 'saveUnit', 'deleteUnit',
   'updateProducts', 'importProducts', 'listProductPhotos', 'listProducts',
 ];
 

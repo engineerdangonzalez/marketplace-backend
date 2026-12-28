@@ -30,7 +30,7 @@ function isPrice(value) {
 
 function validBulkProduct(input) {
   return input && typeof input.productCode === 'string' &&
-    ['bolsa', 'pieza', 'kilo', 'litro', 'caja', 'metro'].includes(input.unit) &&
+    typeof input.unit === 'string' &&
     isPrice(input.unitPriceCents) && (input.granelName === undefined ||
       (typeof input.granelName === 'string' && input.granelName.trim().length <= 160)) &&
     (input.barcode === undefined || (typeof input.barcode === 'string' && input.barcode.trim().length <= 128));
@@ -619,6 +619,24 @@ function openCatalog(filename) {
     if (!db.prepare('PRAGMA table_info(business_info)').all().some(({ name }) => name === 'ticket_message_style')) {
       db.exec("ALTER TABLE business_info ADD COLUMN ticket_message_style TEXT NOT NULL DEFAULT 'normal'");
     }
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'product_units'").get()) {
+      const preserveQuotationProduct = db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'preserve_deleted_quotation_product'").get();
+      db.exec(`
+        CREATE TABLE product_units (name TEXT PRIMARY KEY) STRICT;
+        INSERT INTO product_units VALUES ('bolsa'), ('pieza'), ('kilo'), ('litro'), ('caja'), ('metro');
+        DROP TRIGGER preserve_deleted_quotation_product;
+      `);
+      for (const table of ['products', 'bulk_product_variants', 'kit_manual_products']) {
+        const definition = table === 'bulk_product_variants' ? "TEXT NOT NULL DEFAULT ''" : 'TEXT';
+        db.exec(`
+          ALTER TABLE ${table} ADD COLUMN unit_next ${definition};
+          UPDATE ${table} SET unit_next = unit;
+          ALTER TABLE ${table} DROP COLUMN unit;
+          ALTER TABLE ${table} RENAME COLUMN unit_next TO unit;
+        `);
+      }
+      db.exec(preserveQuotationProduct.sql);
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -731,7 +749,7 @@ function openCatalog(filename) {
     'UPDATE supplier_products SET purchase_price_cents = ? WHERE supplier_id = ? AND product_id = ?');
   const deleteSupplierProduct = db.prepare('DELETE FROM supplier_products WHERE supplier_id = ? AND product_id = ?');
 
-  const getCardCharge = db.prepare('SELECT name, basis_points AS basisPoints, payer FROM card_charge_settings WHERE id = 1');
+  const getCardCharge = db.prepare("SELECT name, basis_points AS basisPoints, 'business' AS payer FROM card_charge_settings WHERE id = 1");
   const saveCardCharge = db.prepare(`
     INSERT INTO card_charge_settings (id, name, basis_points, payer) VALUES (1, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET name = excluded.name, basis_points = excluded.basis_points, payer = excluded.payer
@@ -797,7 +815,7 @@ function openCatalog(filename) {
   const saleProductById = db.prepare('SELECT variable_price AS variablePrice, price_cents AS priceCents FROM products WHERE id = ?');
   const saleProductByCode = db.prepare(`
     SELECT variable_price AS variablePrice FROM products
-    WHERE code = ? COLLATE NOCASE OR barcode = ? COLLATE NOCASE
+    WHERE code = ? COLLATE NOCASE OR barcode = ? COLLATE NOCASE OR secondary_code = ? COLLATE NOCASE
   `);
   const saleBulkById = db.prepare(`
     SELECT p.variable_price AS variablePrice FROM bulk_product_variants v JOIN products p ON p.code = v.product_code
@@ -938,7 +956,7 @@ function openCatalog(filename) {
     if (!Number.isSafeInteger(quotationId) || typeof name !== 'string' || !name.trim() ||
         !Number.isSafeInteger(quantity) || quantity < 1 || typeof code !== 'string' ||
         (brandId !== null && (!Number.isSafeInteger(brandId) || brandId < 1)) ||
-        (unit !== null && !['bolsa', 'pieza', 'kilo', 'litro', 'caja', 'metro'].includes(unit))) return false;
+        (unit !== null && !validUnit(unit))) return false;
     const values = [name.trim(), quantity, code.trim() || null, unit, brandId, quotationId];
     return (id === undefined ? addManualQuotationItem.run(...values) : updateManualQuotationItem.run(...values, id)).changes > 0;
   }
@@ -1029,6 +1047,16 @@ function openCatalog(filename) {
   `);
 
   const categoryById = db.prepare('SELECT id FROM categories WHERE id = ?');
+  const listUnits = db.prepare('SELECT name FROM product_units ORDER BY name');
+  const unitExists = db.prepare('SELECT 1 FROM product_units WHERE name = ?');
+  const createUnit = db.prepare('INSERT INTO product_units (name) VALUES (?) ON CONFLICT DO NOTHING');
+  const renameUnit = db.prepare('UPDATE product_units SET name = ? WHERE name = ?');
+  const deleteUnit = db.prepare('DELETE FROM product_units WHERE name = ?');
+  const unitTables = ['products', 'bulk_product_variants', 'kit_manual_products', 'quotation_items'];
+  const unitReferences = unitTables.map((table) => db.prepare(`SELECT 1 FROM ${table} WHERE unit = ? LIMIT 1`));
+  const updateUnitReferences = unitTables.map((table) => db.prepare(`UPDATE ${table} SET unit = ? WHERE unit = ?`));
+  const validUnit = (unit) => typeof unit === 'string' && !!unitExists.get(unit);
+
   const listCategories = db.prepare(`
     SELECT id, name, (SELECT count(*) FROM products WHERE category_id = categories.id) AS productCount
     FROM categories ORDER BY id <> 1, name
@@ -1136,7 +1164,7 @@ function openCatalog(filename) {
     const barcodeFormat = barcode === null ? null : (input.barcodeFormat === undefined ? existing?.barcodeFormat ?? null : input.barcodeFormat);
     const size = input.size === undefined ? existing?.size ?? null : input.size?.trim() || null;
     const unit = input.unit === undefined ? existing?.unit ?? null : input.unit;
-    if (unit !== null && !['bolsa', 'pieza', 'kilo', 'litro', 'caja', 'metro'].includes(unit)) return { status: 'invalid-unit' };
+    if (unit !== null && !validUnit(unit)) return { status: 'invalid-unit' };
     const content = input.content === undefined ? existing?.content ?? null : input.content?.trim() || null;
     const values = {
       ...fields, unit, content, stock: input.stock ?? existing?.stock ?? 0, itemCodeMissing: Number(itemCodeMissing), barcode, brandId, categoryId, secondaryCode, description, barcodeFormat, size, imageKey,
@@ -1196,7 +1224,7 @@ function openCatalog(filename) {
         }
 
         let message = 'Revisa los datos del producto y sus precios.';
-        if (result.status === 'invalid-unit') message = 'Selecciona una unidad válida: bolsa, pieza, kilo, litro, caja o metro.';
+        if (result.status === 'invalid-unit') message = 'Selecciona una unidad configurada.';
         if (result.status === 'invalid-stock') message = 'El stock debe ser un número entero mayor o igual a cero.';
         if (result.status === 'invalid-brand') message = 'La marca seleccionada no está disponible.';
         if (result.status === 'invalid-category') message = 'La categoría seleccionada no está disponible.';
@@ -1245,7 +1273,7 @@ function openCatalog(filename) {
       return typeof barcode === 'string' && barcode.trim() ? findBulkProductByBarcode.get(barcode.trim()) ?? null : null;
     },
     createBulkProduct(input) {
-      if (!validBulkProduct(input)) return { status: 'invalid' };
+      if (!validBulkProduct(input) || !validUnit(input.unit)) return { status: 'invalid' };
       return transaction(() => {
         const barcode = input.barcode?.trim() || null;
         if (barcode && (bulkBarcodeOwner.get(barcode) || findKitByBarcode.get(barcode) || byCaseInsensitiveCode.get(barcode, barcode, barcode))) {
@@ -1256,7 +1284,7 @@ function openCatalog(filename) {
       });
     },
     updateBulkProduct(id, input) {
-      if (!Number.isSafeInteger(id) || id < 1 || !validBulkProduct(input)) return { status: 'invalid' };
+      if (!Number.isSafeInteger(id) || id < 1 || !validBulkProduct(input) || !validUnit(input.unit)) return { status: 'invalid' };
       const { productCode, unit, unitPriceCents } = input;
       return transaction(() => {
         const barcode = input.barcode?.trim() || null;
@@ -1435,7 +1463,7 @@ function openCatalog(filename) {
       const { name, itemCode = null, unit = null, quantity, priceCents = null } = input ?? {};
       if (!Number.isSafeInteger(kitId) || kitId < 1 || typeof name !== 'string' || !name.trim() ||
           name.trim().length > 160 || (itemCode !== null && (typeof itemCode !== 'string' || itemCode.trim().length > 60)) ||
-          (unit !== null && !['bolsa', 'pieza', 'kilo', 'litro', 'caja', 'metro'].includes(unit)) ||
+          (unit !== null && !validUnit(unit)) ||
           !Number.isSafeInteger(quantity) || quantity < 1 ||
           (priceCents !== null && (!Number.isSafeInteger(priceCents) || priceCents < 0 || !Number.isSafeInteger(priceCents * quantity))) ||
           (id !== null && (typeof id !== 'string' || !id.startsWith('manual:')))) return false;
@@ -1491,7 +1519,7 @@ function openCatalog(filename) {
       if (!settings || typeof settings.name !== 'string' || !settings.name.trim() || settings.name.trim().length > 80 ||
           !Number.isInteger(settings.basisPoints) || settings.basisPoints < 1 || settings.basisPoints > 10000 ||
           !['customer', 'business'].includes(settings.payer)) return false;
-      saveCardCharge.run(settings.name.trim(), settings.basisPoints, settings.payer);
+      saveCardCharge.run(settings.name.trim(), settings.basisPoints, 'business');
       return true;
     },
     markSaleCommissionPaid(id, paymentMethod = 'cash') {
@@ -1587,7 +1615,7 @@ function openCatalog(filename) {
       for (const item of items) {
         if (!item || typeof item.name !== 'string' ||
             (item.code != null && typeof item.code !== 'string') ||
-            (item.unit != null && !['bolsa', 'pieza', 'kilo', 'litro', 'caja', 'metro'].includes(item.unit)) ||
+            (item.unit != null && typeof item.unit !== 'string') ||
             !Number.isFinite(item.quantity) || item.quantity <= 0 ||
             !Number.isSafeInteger(item.cents) || item.cents < 0 ||
             !Number.isSafeInteger(item.totalCents) || item.totalCents !== Math.round(item.quantity * item.cents)) {
@@ -1605,6 +1633,7 @@ function openCatalog(filename) {
 
       return transaction(() => {
         const existing = getSaleByRequest.get(requestId);
+        if (!existing && lines.some(({ unit }) => unit !== null && !validUnit(unit))) return { status: 'invalid' };
         const savedLines = existing ? JSON.parse(existing.itemsJson) : null;
         for (const [index, line] of lines.entries()) {
           const { productId, variablePrice } = items[index];
@@ -1614,7 +1643,7 @@ function openCatalog(filename) {
           const product = !existing && !manual && typeof productId === 'string' && !bulk ? saleProductById.get(productId) : null;
           const protectedPrice = existing ? savedLines[index]?.variablePrice : !manual && (
             product?.variablePrice || (bulk && saleBulkById.get(Number(productId.slice(5)))?.variablePrice) ||
-            (code !== null && (saleProductByCode.all(code, code).some((match) => match.variablePrice) || saleBulkByBarcode.get(code)?.variablePrice))
+            (code !== null && (saleProductByCode.all(code, code, code).some((match) => match.variablePrice) || saleBulkByBarcode.get(code)?.variablePrice))
           );
           if (!existing && ((coupons.length && Boolean(protectedPrice) !== Boolean(variablePrice)) ||
               (product?.variablePrice && line.cents !== product.priceCents))) return { status: 'invalid' };
@@ -1698,26 +1727,21 @@ function openCatalog(filename) {
 
         const rate = BigInt(settings?.basisPoints ?? 0);
         const card = BigInt(cardBase);
-        const grossUp = settings?.payer === 'business' && excludedCents > 0;
-        if (grossUp && rate === 10000n) return { status: 'invalid' };
-
-        // Recover the fee on the variable-price share and on the surcharge itself.
-        const denominator = BigInt(totalCents) * (10000n - rate);
-        const surcharge = grossUp ? (card * BigInt(excludedCents) * rate + denominator / 2n) / denominator : 0n;
+        const denominator = BigInt(totalCents) * 10000n;
+        const surcharge = denominator > 0n ? (card * BigInt(excludedCents) * rate + denominator / 2n) / denominator : 0n;
         const terminalBase = card + surcharge;
         const fee = (terminalBase * rate + 5000n) / 10000n;
         const chargeCents = Number(fee);
-        const customerCents = settings?.payer === 'customer' ? chargeCents : Number(surcharge);
+        const customerCents = Number(surcharge);
         const businessCents = chargeCents - customerCents;
         if (!Number.isSafeInteger(Number(terminalBase)) || !Number.isSafeInteger(totalCents + customerCents)) {
           return { status: 'invalid' };
         }
-        if (settings && (expectedCharge.customerCents !== undefined || expectedCharge.businessCents !== undefined ||
-            (settings.payer === 'business' && customerCents > 0)) &&
+        if (settings && (expectedCharge.customerCents !== undefined || expectedCharge.businessCents !== undefined || customerCents > 0) &&
             (expectedCharge.customerCents !== customerCents || expectedCharge.businessCents !== businessCents)) {
           return { status: 'charge-changed' };
         }
-        const adjustedTotal = totalCents + customerCents - businessCents;
+        const adjustedTotal = totalCents - businessCents;
         if (!Number.isSafeInteger(adjustedTotal) || (cashReceivedCents !== null && cashReceivedCents < (splitPayment?.cash ?? adjustedTotal))) return { status: 'invalid' };
         const chargeJson = settings ? JSON.stringify({ ...settings, cents: chargeCents, customerCents, businessCents }) : null;
         const commissionCents = recordedBy === null ? null : Number((BigInt(totalCents) * BigInt(commissionBps) + 5000n) / 10000n) || null;
@@ -1767,6 +1791,30 @@ function openCatalog(filename) {
       if (!Number.isSafeInteger(id) || id === 1) return 'invalid';
       if (removeBrand.run(id).changes) return 'deleted';
       return brandById.get(id) ? 'in-use' : 'missing';
+    },
+    listUnits() {
+      return listUnits.all().map(({ name }) => name);
+    },
+    saveUnit(name, original = null) {
+      if (typeof name !== 'string' || (original !== null && typeof original !== 'string')) return 'invalid';
+      name = name.trim().normalize('NFC').toLocaleLowerCase('es');
+      if (!/^[\p{L}\p{N}][\p{L}\p{N} .-]{0,39}$/u.test(name)) return 'invalid';
+      return transaction(() => {
+        if (original === null) return createUnit.run(name).changes ? 'saved' : 'duplicate';
+        if (!validUnit(original)) return 'missing';
+        if (name === original) return 'saved';
+        if (validUnit(name)) return 'duplicate';
+        renameUnit.run(name, original);
+        for (const update of updateUnitReferences) update.run(name, original);
+        return 'saved';
+      });
+    },
+    deleteUnit(name) {
+      if (typeof name !== 'string') return 'missing';
+      return transaction(() => {
+        if (unitReferences.some((reference) => reference.get(name))) return 'in-use';
+        return deleteUnit.run(name).changes ? 'deleted' : 'missing';
+      });
     },
     listCategories() {
       return listCategories.all().map((category) => ({ ...category }));

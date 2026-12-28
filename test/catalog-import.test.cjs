@@ -2,6 +2,25 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { openCatalog } = require('../catalog.cjs');
 
+test('manages custom units and preserves live references when renaming', () => {
+  const catalog = openCatalog(':memory:');
+  try {
+    assert.ok(catalog.listUnits().includes('pieza'));
+    assert.equal(catalog.saveUnit(' Par '), 'saved');
+    assert.equal(catalog.saveUnit('PAR'), 'duplicate');
+    assert.equal(catalog.saveProduct({ code: '001', name: 'Guantes', unit: 'par', priceCents: 500 }, null).status, 'saved');
+    assert.equal(catalog.deleteUnit('par'), 'in-use');
+    assert.equal(catalog.saveUnit('Juego', 'par'), 'saved');
+    assert.equal(catalog.listProducts()[0].unit, 'juego');
+    assert.equal(catalog.deleteUnit('juego'), 'in-use');
+    assert.equal(catalog.saveProduct({ code: '002', name: 'Guantes', unit: 'par', priceCents: 500 }, null).status, 'invalid-unit');
+    assert.equal(catalog.deleteUnit('bolsa'), 'deleted');
+    assert.ok(!catalog.listUnits().includes('bolsa'));
+  } finally {
+    catalog.close();
+  }
+});
+
 test('bulk import preserves omitted product fields when matched by either identifier', () => {
   const catalog = openCatalog(':memory:');
   try {

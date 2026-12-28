@@ -98,19 +98,45 @@ test('splits card fees for variable-price products and prorates mixed payment af
       { name: 'Regular', quantity: 1, cents: 58500, totalCents: 58500 },
     ];
 
-    const fullCharge = { ...settings, cents: 4708, customerCents: 2368, businessCents: 2340 };
+    const fullCharge = { ...settings, cents: 4703, customerCents: 2250, businessCents: 2453 };
     const cardSale = catalog.recordSale(randomUUID(), items, null, 'card', fullCharge, coupons);
     assert.equal(cardSale.status, 'saved');
     assert.deepEqual(catalog.getSaleTicket(cardSale.id).cardCharge, fullCharge);
 
     const split = { cash: 45900, card: 45900, transfer: 0 };
-    const mixedCharge = { ...settings, cents: 2354, customerCents: 1184, businessCents: 1170 };
+    const mixedCharge = { ...settings, cents: 2351, customerCents: 1125, businessCents: 1226 };
     assert.equal(catalog.recordSale(randomUUID(), items, null, null, { ...mixedCharge, customerCents: 0 }, coupons, 45900, split).status, 'charge-changed');
     const mixedSale = catalog.recordSale(randomUUID(), items, null, null, mixedCharge, coupons, 45900, split);
     assert.equal(mixedSale.status, 'saved');
     const summary = catalog.listSales().find(({ id }) => id === mixedSale.id);
     assert.deepEqual(summary.cardCharge, mixedCharge);
-    assert.equal(summary.totalCents, 91814);
+    assert.equal(summary.totalCents, 90574);
+  } finally {
+    catalog.close();
+  }
+});
+
+test('inherits variable pricing from the linked catalog product', () => {
+  const catalog = openCatalog(':memory:');
+  try {
+    assert.equal(catalog.saveProduct({ code: '46052', name: 'Cable', priceCents: 50000, variablePrice: true }, null).status, 'saved');
+    const bulk = catalog.createBulkProduct({
+      productCode: '46052', unit: 'metro', unitPriceCents: 1800, barcode: 'BULK-CABLE',
+    }).product;
+    assert.equal(catalog.findBulkProductByBarcode('BULK-CABLE').variablePrice, 1);
+    assert.equal(catalog.listBulkProducts('46052')[0].variablePrice, 1);
+    const settings = { name: 'Cargo por tarjeta', basisPoints: 500, payer: 'business' };
+    assert.equal(catalog.saveCardCharge(settings), true);
+    const items = [
+      { name: 'Cable', code: '46052', productId: 'bulk:' + bulk.id, unit: 'metro', quantity: 33, cents: 1800, totalCents: 59400, variablePrice: true },
+      { name: 'Otros productos', quantity: 1, cents: 24200, totalCents: 24200 },
+    ];
+    const charge = { ...settings, cents: 4329, customerCents: 2970, businessCents: 1359 };
+    const sale = catalog.recordSale(randomUUID(), items, null, 'card', charge);
+    assert.equal(sale.status, 'saved');
+    assert.deepEqual(catalog.getSaleTicket(sale.id).cardCharge, charge);
+    assert.equal(catalog.saveProduct({ code: '46052', name: 'Cable', variablePrice: false }, '46052').status, 'saved');
+    assert.equal(catalog.findBulkProductByBarcode('BULK-CABLE').variablePrice, 0);
   } finally {
     catalog.close();
   }
@@ -172,11 +198,12 @@ test('applies the configured card charge and keeps the original charge on retrie
     assert.equal(catalog.listSales()[0].totalCents, 951);
     assert.deepEqual(catalog.getSaleTicket(sale.id).cardCharge, { ...settings, cents: 50, customerCents: 0, businessCents: 50 });
 
-    const customer = { ...settings, payer: 'customer' };
-    assert.equal(catalog.saveCardCharge(customer), true);
+    const updated = { ...settings, basisPoints: 600 };
+    assert.equal(catalog.saveCardCharge({ ...updated, payer: 'customer' }), true);
+    assert.deepEqual({ ...catalog.getCardCharge() }, updated);
     assert.deepEqual(catalog.recordSale(requestId, items, null, 'card', settings), sale);
-    assert.equal(catalog.recordSale(randomUUID(), items, null, 'card', customer).status, 'saved');
-    assert.equal(catalog.listSales()[0].totalCents, 1051);
+    assert.equal(catalog.recordSale(randomUUID(), items, null, 'card', updated).status, 'saved');
+    assert.equal(catalog.listSales()[0].totalCents, 941);
     assert.equal(catalog.recordSale(randomUUID(), items, null, 'transfer').status, 'saved');
     assert.equal(catalog.listSales()[0].totalCents, 1001);
   } finally {
@@ -188,7 +215,7 @@ test('records mixed payments and applies fees and change to the relevant portion
   const catalog = openCatalog(':memory:');
   try {
     const items = [{ name: 'Cable', quantity: 1, cents: 1000, totalCents: 1000 }];
-    const settings = { name: 'Tarjeta', basisPoints: 500, payer: 'customer' };
+    const settings = { name: 'Tarjeta', basisPoints: 500, payer: 'business' };
     const split = { cash: 300, card: 500, transfer: 200 };
     const requestId = randomUUID();
     catalog.saveCardCharge(settings);
@@ -197,7 +224,7 @@ test('records mixed payments and applies fees and change to the relevant portion
     const sale = catalog.recordSale(requestId, items, null, null, settings, [], 500, split, 'Cajero', 750);
     assert.equal(sale.status, 'saved');
     const summary = catalog.listSales()[0];
-    assert.equal(summary.totalCents, 1025);
+    assert.equal(summary.totalCents, 975);
     assert.deepEqual(summary.splitPayment, split);
     assert.equal(summary.recordedBy, 'Cajero');
     assert.equal(summary.commissionCents, 75);
