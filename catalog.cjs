@@ -749,6 +749,22 @@ function openCatalog(filename) {
     'UPDATE supplier_products SET purchase_price_cents = ? WHERE supplier_id = ? AND product_id = ?');
   const deleteSupplierProduct = db.prepare('DELETE FROM supplier_products WHERE supplier_id = ? AND product_id = ?');
 
+  function netSaleAmounts(lines, coupons, subtotal) {
+    let total = subtotal;
+    let excludedCents = 0;
+    for (const line of lines) {
+      if (line.variablePrice) {
+        excludedCents += line.totalCents;
+        continue;
+      }
+      const coupon = coupons.find(({ kitId }) => kitId !== undefined && kitId === line.kitId);
+      if (coupon) total -= Number((BigInt(line.totalCents) * BigInt(coupon.basisPoints) + 5000n) / 10000n);
+    }
+    const discountRate = Math.min(10000, coupons.reduce((sum, coupon) => sum + (coupon.kitId === undefined ? coupon.basisPoints : 0), 0));
+    total -= Number((BigInt(total - excludedCents) * BigInt(discountRate) + 5000n) / 10000n);
+    return { total, excludedCents };
+  }
+
   const getCardCharge = db.prepare("SELECT name, basis_points AS basisPoints, 'business' AS payer FROM card_charge_settings WHERE id = 1");
   const saveCardCharge = db.prepare(`
     INSERT INTO card_charge_settings (id, name, basis_points, payer) VALUES (1, ?, ?, ?)
@@ -1534,16 +1550,29 @@ function openCatalog(filename) {
     listSales() {
       confirmMatureCommissions();
       return listSales.all().map(({ itemsJson, chargeJson, couponsJson, paymentsJson, ...sale }) => {
-        const names = JSON.parse(itemsJson).map(({ name, quantity }) =>
+        const items = JSON.parse(itemsJson);
+        const cardCharge = chargeJson ? JSON.parse(chargeJson) : null;
+        const coupons = JSON.parse(couponsJson ?? '[]');
+        const splitPayment = paymentsJson ? JSON.parse(paymentsJson) : null;
+        const customerFee = cardCharge?.customerCents ?? (cardCharge?.payer === 'customer' ? cardCharge.cents : 0);
+        let paymentAmounts;
+        if (splitPayment) {
+          paymentAmounts = { ...splitPayment, card: splitPayment.card + customerFee };
+        } else if (sale.paymentMethod) {
+          const subtotal = items.reduce((sum, item) => sum + item.totalCents, 0);
+          const { total } = netSaleAmounts(items, coupons, subtotal);
+          paymentAmounts = { cash: 0, card: 0, transfer: 0, [sale.paymentMethod]: total + customerFee };
+        }
+        const names = items.map(({ name, quantity }) =>
           quantity + ' ' + (name.trim().replace(/\s+/g, ' ') || 'Producto sin nombre'));
         const characters = Array.from(names.join(', '));
         const productSummary = characters.length > 100
           ? characters.slice(0, 99).join('').trimEnd() + '…'
           : characters.join('');
         return {
-          ...sale, productSummary, cardCharge: chargeJson ? JSON.parse(chargeJson) : null,
-          coupons: JSON.parse(couponsJson ?? '[]'),
-          ...(paymentsJson && { splitPayment: JSON.parse(paymentsJson) }),
+          ...sale, productSummary, cardCharge, coupons,
+          ...(splitPayment && { splitPayment }),
+          ...(paymentAmounts && { paymentAmounts }),
         };
       });
     },
@@ -1705,13 +1734,8 @@ function openCatalog(filename) {
             if (availability !== 'available') return { status: 'coupon-' + availability };
           }
         }
-        for (const line of lines) {
-          const coupon = currentCoupons.find(({ kitId }) => kitId !== undefined && kitId === line.kitId);
-          if (coupon && !line.variablePrice) totalCents -= Number((BigInt(line.totalCents) * BigInt(coupon.basisPoints) + 5000n) / 10000n);
-        }
-        const discountRate = Math.min(10000, saleCoupons.reduce((sum, coupon) => sum + coupon.basisPoints, 0));
-        const excludedCents = lines.reduce((sum, line) => sum + (line.variablePrice ? line.totalCents : 0), 0);
-        totalCents -= Number((BigInt(totalCents - excludedCents) * BigInt(discountRate) + 5000n) / 10000n);
+        const { total, excludedCents } = netSaleAmounts(lines, currentCoupons, totalCents);
+        totalCents = total;
         if (currentCoupons.length && totalCents === 0 && paymentMethod !== null) return { status: 'invalid' };
         const cardBase = splitPayment?.card ?? totalCents;
         if (splitPayment && splitPayment.cash + splitPayment.card + splitPayment.transfer !== totalCents) return { status: 'invalid' };

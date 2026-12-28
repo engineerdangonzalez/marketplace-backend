@@ -110,6 +110,8 @@ test('splits card fees for variable-price products and prorates mixed payment af
     assert.equal(mixedSale.status, 'saved');
     const summary = catalog.listSales().find(({ id }) => id === mixedSale.id);
     assert.deepEqual(summary.cardCharge, mixedCharge);
+    assert.deepEqual(summary.paymentAmounts, { cash: 45900, card: 47025, transfer: 0 });
+    assert.deepEqual(catalog.listSales().find(({ id }) => id === cardSale.id).paymentAmounts, { cash: 0, card: 94050, transfer: 0 });
     assert.equal(summary.totalCents, 90574);
   } finally {
     catalog.close();
