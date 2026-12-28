@@ -113,6 +113,22 @@ test('splits card fees for variable-price products and prorates mixed payment af
     assert.deepEqual(summary.paymentAmounts, { cash: 45900, card: 47025, transfer: 0 });
     assert.deepEqual(catalog.listSales().find(({ id }) => id === cardSale.id).paymentAmounts, { cash: 0, card: 94050, transfer: 0 });
     assert.equal(summary.totalCents, 90574);
+
+    const assignedItems = [{ ...items[0], paymentMethod: 'cash' }, { ...items[1], paymentMethod: 'card' }];
+    const assignedSplit = { cash: 45000, card: 46800, transfer: 0 };
+    const assignedCharge = { ...settings, cents: 2340, customerCents: 0, businessCents: 2340 };
+    assert.equal(catalog.recordSale(randomUUID(), assignedItems, null, null, assignedCharge, coupons, 45900, split).status, 'invalid');
+    const assigned = catalog.recordSale(randomUUID(), assignedItems, null, null, assignedCharge, coupons, 45000, assignedSplit);
+    assert.equal(assigned.status, 'saved');
+    const assignedTicket = catalog.getSaleTicket(assigned.id);
+    assert.deepEqual(assignedTicket.items.map(({ paymentMethod }) => paymentMethod), ['cash', 'card']);
+    assert.deepEqual(assignedTicket.cardCharge, assignedCharge);
+
+    const copperOnCard = [{ ...items[0], paymentMethod: 'card' }, { ...items[1], paymentMethod: 'transfer' }];
+    const copperCharge = { ...settings, cents: 2363, customerCents: 2250, businessCents: 113 };
+    const copperSale = catalog.recordSale(randomUUID(), copperOnCard, null, null, copperCharge, coupons, null, { cash: 0, card: 45000, transfer: 46800 });
+    assert.equal(copperSale.status, 'saved');
+    assert.deepEqual(catalog.getSaleTicket(copperSale.id).cardCharge, copperCharge);
   } finally {
     catalog.close();
   }

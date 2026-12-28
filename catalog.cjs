@@ -752,17 +752,25 @@ function openCatalog(filename) {
   function netSaleAmounts(lines, coupons, subtotal) {
     let total = subtotal;
     let excludedCents = 0;
-    for (const line of lines) {
+    const discountRate = Math.min(10000, coupons.reduce((sum, coupon) => sum + (coupon.kitId === undefined ? coupon.basisPoints : 0), 0));
+    let eligibleSubtotal = 0;
+    let appliedDiscount = 0;
+    const lineTotals = lines.map((line) => {
       if (line.variablePrice) {
         excludedCents += line.totalCents;
-        continue;
+        return line.totalCents;
       }
       const coupon = coupons.find(({ kitId }) => kitId !== undefined && kitId === line.kitId);
-      if (coupon) total -= Number((BigInt(line.totalCents) * BigInt(coupon.basisPoints) + 5000n) / 10000n);
-    }
-    const discountRate = Math.min(10000, coupons.reduce((sum, coupon) => sum + (coupon.kitId === undefined ? coupon.basisPoints : 0), 0));
-    total -= Number((BigInt(total - excludedCents) * BigInt(discountRate) + 5000n) / 10000n);
-    return { total, excludedCents };
+      const kitDiscount = coupon ? Number((BigInt(line.totalCents) * BigInt(coupon.basisPoints) + 5000n) / 10000n) : 0;
+      const afterKit = line.totalCents - kitDiscount;
+      eligibleSubtotal += afterKit;
+      const discount = Number((BigInt(eligibleSubtotal) * BigInt(discountRate) + 5000n) / 10000n);
+      const lineDiscount = kitDiscount + discount - appliedDiscount;
+      appliedDiscount = discount;
+      total -= lineDiscount;
+      return line.totalCents - lineDiscount;
+    });
+    return { total, excludedCents, lineTotals };
   }
 
   const getCardCharge = db.prepare("SELECT name, basis_points AS basisPoints, 'business' AS payer FROM card_charge_settings WHERE id = 1");
@@ -1652,6 +1660,10 @@ function openCatalog(filename) {
         }
         const { name, code, unit, quantity, cents, totalCents: lineTotal } = item;
         lines.push({ name, code: code ?? null, unit: unit ?? null, quantity, cents, totalCents: lineTotal });
+        if (item.paymentMethod !== undefined) {
+          if (!splitPayment || !['cash', 'card', 'transfer'].includes(item.paymentMethod)) return { status: 'invalid' };
+          lines.at(-1).paymentMethod = item.paymentMethod;
+        }
         if (item.kitId !== undefined) {
           if (!Number.isSafeInteger(item.kitId) || typeof item.productId !== 'string') return { status: 'invalid' };
           Object.assign(lines.at(-1), { kitId: item.kitId, productId: item.productId });
@@ -1734,11 +1746,22 @@ function openCatalog(filename) {
             if (availability !== 'available') return { status: 'coupon-' + availability };
           }
         }
-        const { total, excludedCents } = netSaleAmounts(lines, currentCoupons, totalCents);
+        const { total, excludedCents, lineTotals } = netSaleAmounts(lines, currentCoupons, totalCents);
         totalCents = total;
         if (currentCoupons.length && totalCents === 0 && paymentMethod !== null) return { status: 'invalid' };
         const cardBase = splitPayment?.card ?? totalCents;
         if (splitPayment && splitPayment.cash + splitPayment.card + splitPayment.transfer !== totalCents) return { status: 'invalid' };
+        let protectedCardCents = null;
+        if (lines.some((line) => line.paymentMethod !== undefined)) {
+          const assigned = { cash: 0, card: 0, transfer: 0 };
+          protectedCardCents = 0;
+          for (const [index, line] of lines.entries()) {
+            if (!line.paymentMethod) return { status: 'invalid' };
+            assigned[line.paymentMethod] += lineTotals[index];
+            if (line.variablePrice && line.paymentMethod === 'card') protectedCardCents += lineTotals[index];
+          }
+          if (Object.keys(assigned).some((method) => assigned[method] !== splitPayment[method])) return { status: 'invalid' };
+        }
         const recordedCharge = existing?.chargeJson ? JSON.parse(existing.chargeJson) : null;
         const settings = existing ? recordedCharge : (paymentMethod === 'card' || splitPayment?.card > 0) ? getCardCharge.get() ?? null : null;
         if (settings ? (!expectedCharge || settings.name !== expectedCharge.name ||
@@ -1752,7 +1775,8 @@ function openCatalog(filename) {
         const rate = BigInt(settings?.basisPoints ?? 0);
         const card = BigInt(cardBase);
         const denominator = BigInt(totalCents) * 10000n;
-        const surcharge = denominator > 0n ? (card * BigInt(excludedCents) * rate + denominator / 2n) / denominator : 0n;
+        const surcharge = protectedCardCents !== null ? (BigInt(protectedCardCents) * rate + 5000n) / 10000n
+          : denominator > 0n ? (card * BigInt(excludedCents) * rate + denominator / 2n) / denominator : 0n;
         const terminalBase = card + surcharge;
         const fee = (terminalBase * rate + 5000n) / 10000n;
         const chargeCents = Number(fee);
