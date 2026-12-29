@@ -935,6 +935,7 @@ function openCatalog(filename) {
     SELECT count(*) AS itemCount, count(*) FILTER (WHERE reviewed = 0) AS unreviewed
     FROM quotation_items WHERE quotation_id = ?
   `);
+  const isPendingQuotation = db.prepare("SELECT 1 FROM quotations WHERE id = ? AND status = 'pending'");
   const removeQuotation = db.prepare('DELETE FROM quotations WHERE id = ?');
   const listQuotationItems = db.prepare(`
     SELECT qi.id, qi.product_id AS productId, p.code AS productCode,
@@ -949,7 +950,7 @@ function openCatalog(filename) {
     INSERT INTO quotation_items (quotation_id, product_id, quantity)
     SELECT q.id, p.id, ?
     FROM products p JOIN quotations q ON q.id = ?
-    WHERE p.code = ? AND (
+    WHERE p.code = ? AND q.status = 'pending' AND (
       q.supplier_id IS NULL OR EXISTS (
         SELECT 1 FROM supplier_products sp WHERE sp.supplier_id = q.supplier_id AND sp.product_id = p.id
       )
@@ -959,7 +960,7 @@ function openCatalog(filename) {
   `);
   const addManualQuotationItem = db.prepare(`
     INSERT INTO quotation_items (quotation_id, product_name, quantity, item_code, unit, manual, manual_brand_id)
-    SELECT id, ?, ?, ?, ?, 1, ? FROM quotations WHERE id = ?
+    SELECT id, ?, ?, ?, ?, 1, ? FROM quotations WHERE id = ? AND status = 'pending'
   `);
   const manualProductForCatalog = db.prepare(`
     SELECT item_code AS code, product_name AS name, unit, manual_brand_id AS brandId, manual_cost_cents AS buyPriceCents
@@ -981,6 +982,7 @@ function openCatalog(filename) {
   const updateManualQuotationItem = db.prepare(`
     UPDATE quotation_items SET product_name = ?, quantity = ?, item_code = ?, unit = ?, manual_brand_id = ?
     WHERE quotation_id = ? AND id = ? AND manual = 1 AND reviewed = 0
+      AND EXISTS (SELECT 1 FROM quotations WHERE id = quotation_items.quotation_id AND status = 'pending')
   `);
   function saveManualQuotationItem(quotationId, input, id) {
     const { name, quantity, code, unit, brandId = null } = input ?? {};
@@ -992,15 +994,16 @@ function openCatalog(filename) {
     return (id === undefined ? addManualQuotationItem.run(...values) : updateManualQuotationItem.run(...values, id)).changes > 0;
   }
 
-  const updateQuotationItem = db.prepare('UPDATE quotation_items SET quantity = ? WHERE quotation_id = ? AND id = ? AND reviewed = 0');
+  const updateQuotationItem = db.prepare('UPDATE quotation_items SET quantity = ? WHERE quotation_id = ? AND id = ? AND reviewed = 0 AND EXISTS (SELECT 1 FROM quotations WHERE id = quotation_items.quotation_id AND status = \'pending\')');
   const setQuotationItemReviewed = db.prepare(`
     UPDATE quotation_items SET reviewed = ?
     WHERE quotation_id = ? AND id = ? AND quantity = ?
+      AND EXISTS (SELECT 1 FROM quotations WHERE id = quotation_items.quotation_id AND status = 'pending')
       AND (? = 0 OR COALESCE(
         (SELECT buy_price_cents FROM products WHERE id = quotation_items.product_id), manual_cost_cents
       ) IS NOT NULL)
   `);
-  const deleteQuotationItem = db.prepare('DELETE FROM quotation_items WHERE quotation_id = ? AND id = ? AND reviewed = 0');
+  const deleteQuotationItem = db.prepare('DELETE FROM quotation_items WHERE quotation_id = ? AND id = ? AND reviewed = 0 AND EXISTS (SELECT 1 FROM quotations WHERE id = quotation_items.quotation_id AND status = \'pending\')');
 
   const summaryColumns = 'code, CASE WHEN item_code_missing = 0 THEN code END AS itemCode, secondary_code AS secondaryCode, barcode, barcode_format AS barcodeFormat, description, name, brand_id AS brandId, (SELECT name FROM brands WHERE id = products.brand_id) AS brand, category_id AS categoryId, (SELECT name FROM categories WHERE id = products.category_id) AS category, size, price_cents AS priceCents, buy_price_cents AS buyPriceCents, offer_price_cents AS offerPriceCents, offer_enabled AS offerEnabled, offer_ends_on AS offerEndsOn, variable_price AS variablePrice, stock, unit, content';
   const columns = `${summaryColumns}, image_key AS imageKey`;
@@ -1365,6 +1368,7 @@ function openCatalog(filename) {
       if (!Number.isSafeInteger(quotationId) || !Number.isSafeInteger(id) ||
           (cents !== null && (!Number.isSafeInteger(cents) || cents < 0))) return false;
       return transaction(() => {
+        if (!isPendingQuotation.get(quotationId)) return false;
         const line = quotationCostTarget.get(quotationId, id);
         if (!line) return false;
         if (line.manual) return setManualQuotationCost.run(cents, quotationId, id).changes > 0;
@@ -1375,6 +1379,7 @@ function openCatalog(filename) {
     promoteManualQuotationItem(quotationId, id) {
       if (!Number.isSafeInteger(quotationId) || !Number.isSafeInteger(id)) return 'missing';
       return transaction(() => {
+        if (!isPendingQuotation.get(quotationId)) return 'invalid';
         const line = manualProductForCatalog.get(quotationId, id);
         if (!line) return 'missing';
         const code = line.code || suggestInternalCode();
