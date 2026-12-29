@@ -369,6 +369,9 @@ function openCatalog(filename) {
         name TEXT NOT NULL CHECK (length(trim(name)) > 0)
       ) STRICT;
     `);
+    if (!db.prepare('PRAGMA table_info(quotations)').all().some(({ name }) => name === 'status')) {
+      db.exec("ALTER TABLE quotations ADD COLUMN status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'confirmed', 'canceled'))");
+    }
     if (!db.prepare('PRAGMA table_info(quotations)').all().some(({ name }) => name === 'supplier_id')) {
       db.exec('ALTER TABLE quotations ADD COLUMN supplier_id INTEGER REFERENCES suppliers(id) ON DELETE SET NULL');
     }
@@ -917,7 +920,7 @@ function openCatalog(filename) {
   const removeSupplier = db.prepare('DELETE FROM suppliers WHERE id = ?');
 
   const quotationWithSupplier = `
-    SELECT q.id, q.name, q.created_at AS createdAt, q.supplier_id AS supplierId, s.name AS supplierName, q.use_supplier_catalog AS useSupplierCatalog
+    SELECT q.id, q.name, q.status, q.created_at AS createdAt, q.supplier_id AS supplierId, s.name AS supplierName, q.use_supplier_catalog AS useSupplierCatalog
     FROM quotations q LEFT JOIN suppliers s ON s.id = q.supplier_id
   `;
   const listQuotations = db.prepare(quotationWithSupplier + ' ORDER BY q.id DESC');
@@ -925,8 +928,12 @@ function openCatalog(filename) {
   const getSupplier = db.prepare('SELECT id FROM suppliers WHERE id = ?');
   const insertQuotation = db.prepare('INSERT INTO quotations (name, supplier_id, use_supplier_catalog) VALUES (?, ?, 1) RETURNING id');
   const updateQuotation = db.prepare(`
-    UPDATE quotations SET name = ?, supplier_id = CASE WHEN ? THEN ? ELSE supplier_id END
+    UPDATE quotations SET name = ?, supplier_id = CASE WHEN ? THEN ? ELSE supplier_id END, status = COALESCE(?, status)
     WHERE id = ? RETURNING id
+  `);
+  const quotationReview = db.prepare(`
+    SELECT count(*) AS itemCount, count(*) FILTER (WHERE reviewed = 0) AS unreviewed
+    FROM quotation_items WHERE quotation_id = ?
   `);
   const removeQuotation = db.prepare('DELETE FROM quotations WHERE id = ?');
   const listQuotationItems = db.prepare(`
@@ -1806,16 +1813,25 @@ function openCatalog(filename) {
     listQuotations() {
       return listQuotations.all().map((quotation) => ({ ...quotation }));
     },
-    saveQuotation(name, id, supplierId) {
+    saveQuotation(name, id, supplierId, status) {
       if (typeof name !== 'string' || !name.trim() || (id !== null && (!Number.isSafeInteger(id) || id < 1))) {
         return { status: 'invalid' };
       }
       if (supplierId != null && (!Number.isSafeInteger(supplierId) || supplierId < 1)) return { status: 'invalid' };
+      if (status !== undefined && (!['pending', 'confirmed', 'canceled'].includes(status) || (id === null && status !== 'pending'))) {
+        return { status: 'invalid' };
+      }
       return transaction(() => {
         if (supplierId != null && !getSupplier.get(supplierId)) return { status: 'invalid-supplier' };
+        if (status === 'confirmed') {
+          const current = getQuotation.get(id);
+          if (!current) return { status: 'missing' };
+          const { itemCount, unreviewed } = quotationReview.get(id);
+          if (current.status !== 'confirmed' && (!itemCount || unreviewed)) return { status: 'unreviewed-items' };
+        }
         const row = id === null
           ? insertQuotation.get(name.trim(), supplierId ?? null)
-          : updateQuotation.get(name.trim(), Number(supplierId !== undefined), supplierId ?? null, id);
+          : updateQuotation.get(name.trim(), Number(supplierId !== undefined), supplierId ?? null, status ?? null, id);
         return row ? { status: 'saved', quotation: getQuotation.get(row.id) } : { status: 'missing' };
       });
     },
