@@ -13,7 +13,7 @@ const catalogOperations = [
   'listKits', 'findKitByBarcode', 'createKit', 'renameKit', 'setKitCoupon', 'deleteKit', 'listKitProducts', 'addKitProduct', 'addKitBulkProduct', 'saveKitManualProduct', 'updateKitProduct', 'removeKitProduct',
   'listSuppliers', 'saveSupplier', 'deleteSupplier', 'listSupplierProducts', 'importSupplierProducts', 'saveSupplierProduct', 'copyProductPurchasePrice', 'copySupplierPurchasePrices', 'deleteSupplierProduct',
   'listCoupons', 'createCoupon', 'updateCouponLimits', 'deleteCoupon', 'getCardCharge', 'saveCardCharge', 'listSales', 'markSaleCommissionPaid', 'recordSale', 'getSaleTicket', 'cancelSale', 'deleteSale',
-  'listQuotations', 'saveQuotation', 'deleteQuotation',
+  'listQuotations', 'saveQuotation', 'deleteQuotation', 'listPurchases', 'createPurchase', 'savePurchaseReceipt', 'savePurchaseOrderNumber', 'recordPurchasePayment', 'getPurchasePaymentEvidence', 'savePurchasePaymentEvidence',
   'listBrands', 'saveBrand', 'deleteBrand', 'listCategories', 'saveCategory', 'deleteCategory', 'listUnits', 'saveUnit', 'deleteUnit',
   'updateProducts', 'importProducts', 'listProductPhotos', 'listProducts',
 ];

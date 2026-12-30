@@ -640,6 +640,38 @@ function openCatalog(filename) {
       }
       db.exec(preserveQuotationProduct.sql);
     }
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS purchases (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        quotation_id INTEGER NOT NULL UNIQUE,
+        quotation_name TEXT NOT NULL,
+        supplier_id INTEGER NOT NULL,
+        supplier_name TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'received', 'canceled')),
+        revision INTEGER NOT NULL DEFAULT 0,
+        items_json TEXT NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS purchase_payments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        purchase_id INTEGER NOT NULL REFERENCES purchases(id),
+        request_id TEXT NOT NULL,
+        amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+        method TEXT NOT NULL CHECK (method IN ('cash', 'card', 'transfer')),
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        UNIQUE(purchase_id, request_id)
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS purchase_payments_purchase ON purchase_payments(purchase_id, id);
+    `);
+    if (!db.prepare('PRAGMA table_info(purchases)').all().some(({ name }) => name === 'order_number')) {
+      db.exec(`
+        ALTER TABLE purchases ADD COLUMN order_number TEXT;
+        CREATE UNIQUE INDEX purchases_order_number ON purchases (order_number COLLATE NOCASE);
+      `);
+    }
+    if (!db.prepare('PRAGMA table_info(purchase_payments)').all().some(({ name }) => name === 'evidence_base64')) {
+      db.exec('ALTER TABLE purchase_payments ADD COLUMN evidence_base64 TEXT');
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -920,9 +952,40 @@ function openCatalog(filename) {
   const removeSupplier = db.prepare('DELETE FROM suppliers WHERE id = ?');
 
   const quotationWithSupplier = `
-    SELECT q.id, q.name, q.status, q.created_at AS createdAt, q.supplier_id AS supplierId, s.name AS supplierName, q.use_supplier_catalog AS useSupplierCatalog
+    SELECT q.id, q.name, q.status, q.created_at AS createdAt, q.supplier_id AS supplierId, s.name AS supplierName, q.use_supplier_catalog AS useSupplierCatalog,
+      (SELECT id FROM purchases WHERE quotation_id = q.id) AS purchaseId
     FROM quotations q LEFT JOIN suppliers s ON s.id = q.supplier_id
   `;
+  const purchaseColumns = 'id, quotation_id AS quotationId, quotation_name AS quotationName, order_number AS orderNumber, supplier_id AS supplierId, supplier_name AS supplierName, created_at AS createdAt, status, revision, items_json AS itemsJson';
+  const listPurchases = db.prepare(`SELECT ${purchaseColumns} FROM purchases ORDER BY id DESC`);
+  const purchaseProductBarcode = db.prepare('SELECT barcode FROM products WHERE id = ?');
+  const purchasePayments = db.prepare(`
+    SELECT id, request_id AS requestId, amount_cents AS amountCents, method, created_at AS createdAt, evidence_base64 IS NOT NULL AS hasEvidence
+    FROM purchase_payments WHERE purchase_id = ? ORDER BY id
+  `);
+  const insertPurchasePayment = db.prepare('INSERT INTO purchase_payments (purchase_id, request_id, amount_cents, method, evidence_base64) VALUES (?, ?, ?, ?, ?)');
+  const purchasePaymentEvidence = db.prepare('SELECT evidence_base64 AS evidence FROM purchase_payments WHERE id = ?');
+  const setPurchasePaymentEvidence = db.prepare('UPDATE purchase_payments SET evidence_base64 = ? WHERE id = ? AND evidence_base64 IS NULL');
+  function purchaseBalance(items, payments) {
+    const cost = items.reduce((sum, item) => sum + BigInt(item.receivedQuantity) * BigInt(item.unitCostCents), 0n);
+    return payments.reduce((balance, payment) => balance - BigInt(payment.amountCents), cost);
+  }
+
+  const getPurchase = db.prepare(`SELECT ${purchaseColumns} FROM purchases WHERE id = ?`);
+  function normalizePurchaseOrderNumber(value) {
+    if (typeof value !== 'string') return null;
+    const number = value.trim().normalize('NFC').toLocaleUpperCase('es');
+    return /^[\p{L}\p{N}][\p{L}\p{N} ._/\-]{0,39}$/u.test(number) ? number : null;
+  }
+  const purchaseByOrderNumber = db.prepare('SELECT id FROM purchases WHERE order_number = ? COLLATE NOCASE');
+  const updatePurchaseOrderNumber = db.prepare('UPDATE purchases SET order_number = ? WHERE id = ?');
+  const insertPurchase = db.prepare(`
+    INSERT INTO purchases (quotation_id, quotation_name, supplier_id, supplier_name, items_json, order_number)
+    VALUES (?, ?, ?, ?, ?, ?) RETURNING id
+  `);
+  const updatePurchaseReceipt = db.prepare(`
+    UPDATE purchases SET status = ?, items_json = ?, revision = revision + 1 WHERE id = ?
+  `);
   const listQuotations = db.prepare(quotationWithSupplier + ' ORDER BY q.id DESC');
   const getQuotation = db.prepare(quotationWithSupplier + ' WHERE q.id = ?');
   const getSupplier = db.prepare('SELECT id FROM suppliers WHERE id = ?');
@@ -935,8 +998,10 @@ function openCatalog(filename) {
     SELECT count(*) AS itemCount, count(*) FILTER (WHERE reviewed = 0) AS unreviewed
     FROM quotation_items WHERE quotation_id = ?
   `);
-  const isPendingQuotation = db.prepare("SELECT 1 FROM quotations WHERE id = ? AND status = 'pending'");
-  const removeQuotation = db.prepare('DELETE FROM quotations WHERE id = ?');
+  const editableQuotationIds = `SELECT id FROM quotations WHERE status = 'pending'
+    AND NOT EXISTS (SELECT 1 FROM purchases WHERE quotation_id = quotations.id)`;
+  const isPendingQuotation = db.prepare(`SELECT 1 WHERE ? IN (${editableQuotationIds})`);
+  const removeQuotation = db.prepare('DELETE FROM quotations WHERE id = ? AND NOT EXISTS (SELECT 1 FROM purchases WHERE quotation_id = quotations.id)');
   const listQuotationItems = db.prepare(`
     SELECT qi.id, qi.product_id AS productId, p.code AS productCode,
       CASE WHEN p.id IS NULL THEN qi.item_code WHEN p.item_code_missing = 0 THEN p.code END AS itemCode,
@@ -950,7 +1015,7 @@ function openCatalog(filename) {
     INSERT INTO quotation_items (quotation_id, product_id, quantity)
     SELECT q.id, p.id, ?
     FROM products p JOIN quotations q ON q.id = ?
-    WHERE p.code = ? AND q.status = 'pending' AND (
+    WHERE p.code = ? AND q.id IN (${editableQuotationIds}) AND (
       q.supplier_id IS NULL OR EXISTS (
         SELECT 1 FROM supplier_products sp WHERE sp.supplier_id = q.supplier_id AND sp.product_id = p.id
       )
@@ -960,7 +1025,7 @@ function openCatalog(filename) {
   `);
   const addManualQuotationItem = db.prepare(`
     INSERT INTO quotation_items (quotation_id, product_name, quantity, item_code, unit, manual, manual_brand_id)
-    SELECT id, ?, ?, ?, ?, 1, ? FROM quotations WHERE id = ? AND status = 'pending'
+    SELECT id, ?, ?, ?, ?, 1, ? FROM quotations WHERE id = ? AND id IN (${editableQuotationIds})
   `);
   const manualProductForCatalog = db.prepare(`
     SELECT item_code AS code, product_name AS name, unit, manual_brand_id AS brandId, manual_cost_cents AS buyPriceCents
@@ -982,7 +1047,7 @@ function openCatalog(filename) {
   const updateManualQuotationItem = db.prepare(`
     UPDATE quotation_items SET product_name = ?, quantity = ?, item_code = ?, unit = ?, manual_brand_id = ?
     WHERE quotation_id = ? AND id = ? AND manual = 1 AND reviewed = 0
-      AND EXISTS (SELECT 1 FROM quotations WHERE id = quotation_items.quotation_id AND status = 'pending')
+      AND quotation_id IN (${editableQuotationIds})
   `);
   function saveManualQuotationItem(quotationId, input, id) {
     const { name, quantity, code, unit, brandId = null } = input ?? {};
@@ -994,16 +1059,16 @@ function openCatalog(filename) {
     return (id === undefined ? addManualQuotationItem.run(...values) : updateManualQuotationItem.run(...values, id)).changes > 0;
   }
 
-  const updateQuotationItem = db.prepare('UPDATE quotation_items SET quantity = ? WHERE quotation_id = ? AND id = ? AND reviewed = 0 AND EXISTS (SELECT 1 FROM quotations WHERE id = quotation_items.quotation_id AND status = \'pending\')');
+  const updateQuotationItem = db.prepare(`UPDATE quotation_items SET quantity = ? WHERE quotation_id = ? AND id = ? AND reviewed = 0 AND quotation_id IN (${editableQuotationIds})`);
   const setQuotationItemReviewed = db.prepare(`
     UPDATE quotation_items SET reviewed = ?
     WHERE quotation_id = ? AND id = ? AND quantity = ?
-      AND EXISTS (SELECT 1 FROM quotations WHERE id = quotation_items.quotation_id AND status = 'pending')
+      AND quotation_id IN (${editableQuotationIds})
       AND (? = 0 OR COALESCE(
         (SELECT buy_price_cents FROM products WHERE id = quotation_items.product_id), manual_cost_cents
       ) IS NOT NULL)
   `);
-  const deleteQuotationItem = db.prepare('DELETE FROM quotation_items WHERE quotation_id = ? AND id = ? AND reviewed = 0 AND EXISTS (SELECT 1 FROM quotations WHERE id = quotation_items.quotation_id AND status = \'pending\')');
+  const deleteQuotationItem = db.prepare(`DELETE FROM quotation_items WHERE quotation_id = ? AND id = ? AND reviewed = 0 AND quotation_id IN (${editableQuotationIds})`);
 
   const summaryColumns = 'code, CASE WHEN item_code_missing = 0 THEN code END AS itemCode, secondary_code AS secondaryCode, barcode, barcode_format AS barcodeFormat, description, name, brand_id AS brandId, (SELECT name FROM brands WHERE id = products.brand_id) AS brand, category_id AS categoryId, (SELECT name FROM categories WHERE id = products.category_id) AS category, size, price_cents AS priceCents, buy_price_cents AS buyPriceCents, offer_price_cents AS offerPriceCents, offer_enabled AS offerEnabled, offer_ends_on AS offerEndsOn, variable_price AS variablePrice, stock, unit, content';
   const columns = `${summaryColumns}, image_key AS imageKey`;
@@ -1815,6 +1880,88 @@ function openCatalog(filename) {
 
 
     },
+    listPurchases() {
+      return listPurchases.all().map(({ itemsJson, ...purchase }) => {
+        const items = JSON.parse(itemsJson).map((item) => ({
+          ...item, barcode: item.barcode === undefined && item.productId
+            ? purchaseProductBarcode.get(item.productId)?.barcode ?? null : item.barcode ?? null,
+        }));
+        const payments = purchasePayments.all(purchase.id).map(({ requestId, ...payment }) => payment);
+        const status = purchase.status === 'received' && purchaseBalance(items, payments) === 0n ? 'paid' : purchase.status;
+        return { ...purchase, status, items, payments };
+      });
+    },
+    createPurchase(quotationId, reference) {
+      const orderNumber = normalizePurchaseOrderNumber(reference);
+      if (!orderNumber) return { status: 'invalid-reference' };
+      if (!Number.isSafeInteger(quotationId) || quotationId < 1) return { status: 'missing' };
+      return transaction(() => {
+        const order = getQuotation.get(quotationId);
+        if (!order) return { status: 'missing' };
+        if (order.purchaseId !== null) return { status: 'saved', id: order.purchaseId };
+        if (order.status !== 'confirmed') return { status: 'unconfirmed' };
+        if (order.supplierId === null || order.supplierName === null) return { status: 'missing-supplier' };
+        const items = listQuotationItems.all(quotationId);
+        if (!items.length || items.some((item) => !item.reviewed || item.unitCostCents === null)) return { status: 'incomplete' };
+        const snapshot = items.map(({ id, productId, itemCode, name, unit, quantity, unitCostCents }) => ({
+          id, productId, itemCode, name, unit, quantity, unitCostCents, receivedQuantity: 0,
+          barcode: productId ? purchaseProductBarcode.get(productId)?.barcode ?? null : null,
+        }));
+        if (purchaseByOrderNumber.get(orderNumber)) return { status: 'duplicate-reference' };
+        const { id } = insertPurchase.get(quotationId, order.name, order.supplierId, order.supplierName, JSON.stringify(snapshot), orderNumber);
+        return { status: 'saved', id };
+      });
+    },
+    savePurchaseOrderNumber(id, value) {
+      const orderNumber = normalizePurchaseOrderNumber(value);
+      if (!Number.isSafeInteger(id) || !orderNumber) return 'invalid';
+      return transaction(() => {
+        const owner = purchaseByOrderNumber.get(orderNumber);
+        if (owner && owner.id !== id) return 'duplicate';
+        return updatePurchaseOrderNumber.run(orderNumber, id).changes ? 'saved' : 'missing';
+      });
+    },
+    getPurchasePaymentEvidence(paymentId) {
+      return Number.isSafeInteger(paymentId) ? purchasePaymentEvidence.get(paymentId)?.evidence ?? null : null;
+    },
+    savePurchasePaymentEvidence(paymentId, evidence) {
+      if (!Number.isSafeInteger(paymentId) || typeof evidence !== 'string' || !isPhoto(evidence)) return false;
+      return setPurchasePaymentEvidence.run(evidence, paymentId).changes === 1;
+    },
+    recordPurchasePayment(id, requestId, amountCents, method, evidence = null) {
+      if (!Number.isSafeInteger(id) || typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/.test(requestId) ||
+          !Number.isSafeInteger(amountCents) || amountCents <= 0 || !['cash', 'card', 'transfer'].includes(method) || !isPhoto(evidence)) return 'invalid';
+      return transaction(() => {
+        const purchase = getPurchase.get(id);
+        if (!purchase || purchase.status !== 'received' || !purchase.orderNumber) return 'unavailable';
+        const payments = purchasePayments.all(id);
+        const existing = payments.find((payment) => payment.requestId === requestId);
+        if (existing) {
+          if (existing.amountCents !== amountCents || existing.method !== method) return 'invalid';
+          if (evidence !== null && !existing.hasEvidence) setPurchasePaymentEvidence.run(evidence, existing.id);
+          return 'saved';
+        }
+        if (BigInt(amountCents) > purchaseBalance(JSON.parse(purchase.itemsJson), payments)) return 'overbalance';
+        insertPurchasePayment.run(id, requestId, amountCents, method, evidence);
+        return 'saved';
+      });
+    },
+    savePurchaseReceipt(id, revision, status, received) {
+      if (!Number.isSafeInteger(id) || !Number.isSafeInteger(revision) || !['pending', 'received', 'canceled'].includes(status)) return 'invalid';
+      return transaction(() => {
+        const purchase = getPurchase.get(id);
+        if (!purchase || purchase.status !== 'pending' || purchase.revision !== revision) return 'stale';
+        const items = JSON.parse(purchase.itemsJson);
+        if (status !== 'canceled') {
+          if (!Array.isArray(received) || received.length !== items.length || items.some((item, index) =>
+            !Number.isSafeInteger(received[index]) || received[index] < item.receivedQuantity || received[index] > item.quantity
+          )) return 'invalid';
+          items.forEach((item, index) => { item.receivedQuantity = received[index]; });
+        }
+        updatePurchaseReceipt.run(status, JSON.stringify(items), id);
+        return 'saved';
+      });
+    },
     listQuotations() {
       return listQuotations.all().map((quotation) => ({ ...quotation }));
     },
@@ -1828,9 +1975,10 @@ function openCatalog(filename) {
       }
       return transaction(() => {
         if (supplierId != null && !getSupplier.get(supplierId)) return { status: 'invalid-supplier' };
+        const current = id === null ? null : getQuotation.get(id);
+        if (id !== null && !current) return { status: 'missing' };
+        if (current?.purchaseId != null) return { status: 'linked-purchase' };
         if (status === 'confirmed') {
-          const current = getQuotation.get(id);
-          if (!current) return { status: 'missing' };
           const { itemCount, unreviewed } = quotationReview.get(id);
           if (current.status !== 'confirmed' && (!itemCount || unreviewed)) return { status: 'unreviewed-items' };
         }

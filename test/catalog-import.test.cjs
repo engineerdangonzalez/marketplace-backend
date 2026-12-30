@@ -2,6 +2,73 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { openCatalog } = require('../catalog.cjs');
 
+test('converts a confirmed order once and closes receiving with missing items', () => {
+  const catalog = openCatalog(':memory:');
+  try {
+    const supplier = catalog.saveSupplier('Proveedor', null);
+    const { quotation: order } = catalog.saveQuotation('Pedido', null, supplier.id);
+    assert.equal(catalog.createPurchase(order.id, '0002344124253').status, 'unconfirmed');
+    assert.equal(catalog.addManualQuotationItem(order.id, { name: 'Piezas', quantity: 3, code: 'P1', unit: 'pieza' }), true);
+    assert.equal(catalog.addManualQuotationItem(order.id, { name: 'Cajas', quantity: 2, code: 'C1', unit: 'caja' }), true);
+    for (const item of catalog.listQuotationItems(order.id)) {
+      assert.equal(catalog.setQuotationItemCost(order.id, item.id, 750), true);
+      assert.equal(catalog.setQuotationItemReviewed(order.id, item.id, item.quantity, true), true);
+    }
+    assert.equal(catalog.saveQuotation('Pedido', order.id, undefined, 'confirmed').status, 'saved');
+    const created = catalog.createPurchase(order.id, '0002344124253');
+    assert.equal(created.status, 'saved');
+    assert.deepEqual(catalog.createPurchase(order.id, '0002344124253'), created);
+    assert.equal(catalog.saveQuotation('Cambio', order.id, null, 'pending').status, 'linked-purchase');
+    assert.equal(catalog.deleteQuotation(order.id), false);
+    catalog.saveSupplier('Proveedor renombrado', supplier.id);
+    const [purchase] = catalog.listPurchases();
+    assert.equal(purchase.supplierName, 'Proveedor');
+    assert.equal(purchase.orderNumber, '0002344124253');
+    assert.equal(catalog.savePurchaseOrderNumber(created.id, ' oc-2026/01 '), 'saved');
+    assert.equal(catalog.listPurchases()[0].orderNumber, 'OC-2026/01');
+
+    const { quotation: secondOrder } = catalog.saveQuotation('Otro pedido', null, supplier.id);
+    assert.equal(catalog.addManualQuotationItem(secondOrder.id, { name: 'Piezas', quantity: 1, code: 'P2', unit: 'pieza' }), true);
+    const [secondItem] = catalog.listQuotationItems(secondOrder.id);
+    assert.equal(catalog.setQuotationItemCost(secondOrder.id, secondItem.id, 100), true);
+    assert.equal(catalog.setQuotationItemReviewed(secondOrder.id, secondItem.id, 1, true), true);
+    assert.equal(catalog.saveQuotation(secondOrder.name, secondOrder.id, undefined, 'confirmed').status, 'saved');
+    assert.equal(catalog.createPurchase(secondOrder.id, '').status, 'invalid-reference');
+    assert.equal(catalog.createPurchase(secondOrder.id, 'oc-2026/01').status, 'duplicate-reference');
+    const secondPurchase = catalog.createPurchase(secondOrder.id, 'AB1234');
+    assert.equal(secondPurchase.status, 'saved');
+    assert.equal(catalog.savePurchaseOrderNumber(secondPurchase.id, 'Oc-2026/01'), 'duplicate');
+    assert.equal(purchase.status, 'pending');
+    assert.deepEqual(purchase.items.map(({ quantity, unitCostCents }) => [quantity, unitCostCents]), [[3, 750], [2, 750]]);
+    assert.equal(catalog.savePurchaseReceipt(created.id, 0, 'pending', [1, 0]), 'saved');
+    assert.equal(catalog.savePurchaseReceipt(created.id, 0, 'received', [2, 0]), 'stale');
+    assert.equal(catalog.savePurchaseReceipt(created.id, 1, 'received', [4, 0]), 'invalid');
+    assert.equal(catalog.savePurchaseReceipt(created.id, 1, 'received', [2, 0]), 'saved');
+    const closed = catalog.listPurchases().find(({ id }) => id === created.id);
+    assert.equal(closed.status, 'received');
+    assert.deepEqual(closed.items.map(({ receivedQuantity }) => receivedQuantity), [2, 0]);
+    const first = '00000000-0000-4000-8000-000000000001';
+    const second = '00000000-0000-4000-8000-000000000002';
+    assert.equal(catalog.recordPurchasePayment(created.id, first, 1000, 'cash'), 'saved');
+    assert.equal(catalog.recordPurchasePayment(created.id, first, 1000, 'cash'), 'saved');
+    assert.equal(catalog.listPurchases().find(({ id }) => id === created.id).status, 'received');
+    assert.equal(catalog.recordPurchasePayment(created.id, second, 501, 'transfer'), 'overbalance');
+    const evidence = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lWsAAAAASUVORK5CYII=';
+    assert.equal(catalog.recordPurchasePayment(created.id, second, 500, 'transfer', 'data:text/html;base64,AAAA'), 'invalid');
+    assert.equal(catalog.recordPurchasePayment(created.id, second, 500, 'transfer', evidence), 'saved');
+    const paid = catalog.listPurchases().find(({ id }) => id === created.id);
+    assert.equal(paid.status, 'paid');
+    assert.deepEqual(paid.payments.map(({ amountCents, method }) => [amountCents, method]), [[1000, 'cash'], [500, 'transfer']]);
+    assert.deepEqual(paid.payments.map(({ hasEvidence }) => hasEvidence), [0, 1]);
+    assert.equal(catalog.getPurchasePaymentEvidence(paid.payments[1].id), evidence);
+    assert.equal(catalog.savePurchasePaymentEvidence(paid.payments[0].id, evidence), true);
+    assert.equal(catalog.getPurchasePaymentEvidence(paid.payments[0].id), evidence);
+    assert.equal(catalog.savePurchasePaymentEvidence(paid.payments[0].id, evidence), false);
+  } finally {
+    catalog.close();
+  }
+});
+
 test('manages custom units and preserves live references when renaming', () => {
   const catalog = openCatalog(':memory:');
   try {
