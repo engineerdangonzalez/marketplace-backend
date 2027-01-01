@@ -967,7 +967,7 @@ function openCatalog(filename) {
   const purchasePaymentEvidence = db.prepare('SELECT evidence_base64 AS evidence FROM purchase_payments WHERE id = ?');
   const setPurchasePaymentEvidence = db.prepare('UPDATE purchase_payments SET evidence_base64 = ? WHERE id = ? AND evidence_base64 IS NULL');
   function purchaseBalance(items, payments) {
-    const cost = items.reduce((sum, item) => sum + BigInt(item.receivedQuantity) * BigInt(item.unitCostCents), 0n);
+    const cost = items.reduce((sum, item) => sum + BigInt(item.receivedQuantity) * BigInt(item.invoicedUnitCostCents ?? item.unitCostCents), 0n);
     return payments.reduce((balance, payment) => balance - BigInt(payment.amountCents), cost);
   }
 
@@ -1946,7 +1946,7 @@ function openCatalog(filename) {
         return 'saved';
       });
     },
-    savePurchaseReceipt(id, revision, status, received) {
+    savePurchaseReceipt(id, revision, status, received, invoicedCosts) {
       if (!Number.isSafeInteger(id) || !Number.isSafeInteger(revision) || !['pending', 'received', 'canceled'].includes(status)) return 'invalid';
       return transaction(() => {
         const purchase = getPurchase.get(id);
@@ -1956,7 +1956,12 @@ function openCatalog(filename) {
           if (!Array.isArray(received) || received.length !== items.length || items.some((item, index) =>
             !Number.isSafeInteger(received[index]) || received[index] < item.receivedQuantity || received[index] > item.quantity
           )) return 'invalid';
-          items.forEach((item, index) => { item.receivedQuantity = received[index]; });
+          if (invoicedCosts !== undefined && (!Array.isArray(invoicedCosts) ||
+              invoicedCosts.length !== items.length || !invoicedCosts.every(isPrice))) return 'invalid';
+          items.forEach((item, index) => {
+            item.receivedQuantity = received[index];
+            if (invoicedCosts !== undefined) item.invoicedUnitCostCents = invoicedCosts[index];
+          });
         }
         updatePurchaseReceipt.run(status, JSON.stringify(items), id);
         return 'saved';
