@@ -725,6 +725,9 @@ function openCatalog(filename) {
       `);
       db.exec(productSaleUnitsInsert());
     }
+    if (!db.prepare('PRAGMA table_info(sales)').all().some(({ name }) => name === 'seller_name')) {
+      db.exec('ALTER TABLE sales ADD COLUMN seller_name TEXT');
+    }
     db.exec('COMMIT');
   } catch (error) {
     db.close();
@@ -917,11 +920,11 @@ function openCatalog(filename) {
     UPDATE sales SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND deleted_at IS NULL
   `);
   const insertSale = db.prepare(`
-    INSERT INTO sales (request_id, total_cents, item_count, items_json, ticket_business_json, ticket_pdf_base64, payment_method, card_charge_json, coupons_json, cash_received_cents, payments_json, recorded_by, commission_cents) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO sales (request_id, total_cents, item_count, items_json, ticket_business_json, ticket_pdf_base64, payment_method, card_charge_json, coupons_json, cash_received_cents, payments_json, recorded_by, commission_cents, seller_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(request_id) DO NOTHING
   `);
   const getSaleTicket = db.prepare(`
-    SELECT id, request_id AS requestId, created_at AS createdAt, items_json AS itemsJson, ticket_business_json AS businessJson, ticket_pdf_base64 AS pdfBase64, payment_method AS paymentMethod, card_charge_json AS chargeJson, coupons_json AS couponsJson, cash_received_cents AS cashReceivedCents, payments_json AS paymentsJson, recorded_by AS recordedBy, commission_cents AS commissionCents
+    SELECT id, request_id AS requestId, created_at AS createdAt, items_json AS itemsJson, ticket_business_json AS businessJson, ticket_pdf_base64 AS pdfBase64, payment_method AS paymentMethod, card_charge_json AS chargeJson, coupons_json AS couponsJson, cash_received_cents AS cashReceivedCents, payments_json AS paymentsJson, recorded_by AS recordedBy, commission_cents AS commissionCents, seller_name AS sellerName
     FROM sales WHERE id = ? AND deleted_at IS NULL
   `);
   const saleProductById = db.prepare('SELECT id, variable_price AS variablePrice, price_cents AS priceCents FROM products WHERE id = ?');
@@ -1744,12 +1747,12 @@ function openCatalog(filename) {
       return {
         id: sale.id, cancellationCode: cancellationCode(sale.requestId), paymentMethod: sale.paymentMethod, pdfBase64: sale.pdfBase64, createdAt: sale.createdAt, items: JSON.parse(sale.itemsJson),
         cardCharge: sale.chargeJson ? JSON.parse(sale.chargeJson) : null,
-        coupons: JSON.parse(sale.couponsJson ?? '[]'), cashReceivedCents: sale.cashReceivedCents, recordedBy: sale.recordedBy,
+        coupons: JSON.parse(sale.couponsJson ?? '[]'), cashReceivedCents: sale.cashReceivedCents, recordedBy: sale.recordedBy, sellerName: sale.sellerName,
         ...(sale.paymentsJson && { splitPayment: JSON.parse(sale.paymentsJson) }),
         business: sale.businessJson === null ? (getBusinessInfo.get() ?? null) : JSON.parse(sale.businessJson),
       };
     },
-    recordSale(requestId, items, pdfBase64 = null, paymentMethod = null, expectedCharge = null, coupons = [], cashReceivedCents = null, splitPayment = null, recordedBy = null, commissionBps = 0) {
+    recordSale(requestId, items, pdfBase64 = null, paymentMethod = null, expectedCharge = null, coupons = [], cashReceivedCents = null, splitPayment = null, recordedBy = null, commissionBps = 0, sellerName = null) {
       if (!Number.isSafeInteger(commissionBps) || commissionBps < 0 || commissionBps > 10000) return { status: 'invalid' };
       let paymentsJson = null;
       if (splitPayment !== null) {
@@ -1939,7 +1942,8 @@ function openCatalog(filename) {
         const commissionCents = recordedBy === null ? null : Number((BigInt(totalCents) * BigInt(commissionBps) + 5000n) / 10000n) || null;
         insertSale.run(requestId, adjustedTotal, lines.length, itemsJson,
           JSON.stringify(getBusinessInfo.get() ?? null), pdfBase64, paymentMethod, chargeJson, coupons.length ? JSON.stringify(currentCoupons.map(({ id, code, basisPoints, stackable, kitId }) => ({ id, code, basisPoints, stackable: Boolean(stackable), kitId }))) : null,
-          cashReceivedCents, paymentsJson, recordedBy, commissionCents);
+          cashReceivedCents, paymentsJson, recordedBy, commissionCents,
+          typeof sellerName === 'string' && sellerName.length <= 120 && !/[\r\n]/.test(sellerName) ? sellerName : null);
         const { id } = getSaleByRequest.get(requestId);
         trackProductUnitsSold.run(id);
         if (commissionCents !== null) insertSaleCommission.run(id, commissionCents);

@@ -82,8 +82,11 @@ function createCatalogServer(catalog, token, tls) {
         if (!/^\d{1,5}$/.test(rate) || Number(rate) > 10000) {
           return reply(400, { error: 'Comisión de la venta inválida.' });
         }
+        let sellerName = null;
+        try { sellerName = decodeURIComponent(request.headers['x-marketplace-seller-name'] ?? '').trim() || null; }
+        catch { /* Older or malformed headers fall back to the username. */ }
         const saleArgs = Array.from({ length: 8 }, (_, index) => args[index]);
-        return reply(200, { result: catalog.recordSale(...saleArgs, username, Number(rate)) });
+        return reply(200, { result: catalog.recordSale(...saleArgs, username, Number(rate), sellerName) });
       }
       return reply(200, { result: catalog[operation](...args) });
     } catch {
