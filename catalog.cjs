@@ -691,8 +691,8 @@ function openCatalog(filename) {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         quotation_id INTEGER NOT NULL UNIQUE,
         quotation_name TEXT NOT NULL,
-        supplier_id INTEGER NOT NULL,
-        supplier_name TEXT NOT NULL,
+        supplier_id INTEGER,
+        supplier_name TEXT,
         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
         status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'received', 'canceled')),
         revision INTEGER NOT NULL DEFAULT 0,
@@ -717,6 +717,44 @@ function openCatalog(filename) {
     }
     if (!db.prepare('PRAGMA table_info(purchase_payments)').all().some(({ name }) => name === 'evidence_base64')) {
       db.exec('ALTER TABLE purchase_payments ADD COLUMN evidence_base64 TEXT');
+    }
+    if (db.prepare('PRAGMA table_info(purchases)').all().some(({ name, notnull }) =>
+      (name === 'supplier_id' || name === 'supplier_name') && notnull)) {
+      // Rebuild the parent and its payment table together so foreign keys remain valid.
+      db.exec(`
+        CREATE TABLE purchases_optional_supplier (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          quotation_id INTEGER NOT NULL UNIQUE,
+          quotation_name TEXT NOT NULL,
+          supplier_id INTEGER,
+          supplier_name TEXT,
+          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+          status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'received', 'canceled')),
+          revision INTEGER NOT NULL DEFAULT 0,
+          items_json TEXT NOT NULL,
+          order_number TEXT
+        ) STRICT;
+        CREATE TABLE purchase_payments_optional_supplier (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          purchase_id INTEGER NOT NULL REFERENCES purchases_optional_supplier(id),
+          request_id TEXT NOT NULL,
+          amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+          method TEXT NOT NULL CHECK (method IN ('cash', 'card', 'transfer')),
+          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+          evidence_base64 TEXT,
+          UNIQUE(purchase_id, request_id)
+        ) STRICT;
+        INSERT INTO purchases_optional_supplier
+          SELECT id, quotation_id, quotation_name, supplier_id, supplier_name, created_at, status, revision, items_json, order_number FROM purchases;
+        INSERT INTO purchase_payments_optional_supplier
+          SELECT id, purchase_id, request_id, amount_cents, method, created_at, evidence_base64 FROM purchase_payments;
+        DROP TABLE purchase_payments;
+        DROP TABLE purchases;
+        ALTER TABLE purchases_optional_supplier RENAME TO purchases;
+        ALTER TABLE purchase_payments_optional_supplier RENAME TO purchase_payments;
+        CREATE UNIQUE INDEX purchases_order_number ON purchases (order_number COLLATE NOCASE);
+        CREATE INDEX purchase_payments_purchase ON purchase_payments(purchase_id, id);
+      `);
     }
     if (!db.prepare('PRAGMA table_info(products)').all().some(({ name }) => name === 'units_sold')) {
       db.exec(`
@@ -2147,7 +2185,6 @@ function openCatalog(filename) {
         if (!order) return { status: 'missing' };
         if (order.purchaseId !== null) return { status: 'saved', id: order.purchaseId };
         if (order.status !== 'confirmed') return { status: 'unconfirmed' };
-        if (order.supplierId === null || order.supplierName === null) return { status: 'missing-supplier' };
         const items = listQuotationItems.all(quotationId);
         if (!items.length || items.some((item) => !item.reviewed || item.unitCostCents === null)) return { status: 'incomplete' };
         const snapshot = items.map(({ id, productId, itemCode, name, unit, quantity, unitCostCents }) => ({
@@ -2193,7 +2230,7 @@ function openCatalog(filename) {
         return 'saved';
       });
     },
-    savePurchaseReceipt(id, revision, status, received, invoicedCosts) {
+    savePurchaseReceipt(id, revision, status, received, invoicedCosts, extraItems = []) {
       if (!Number.isSafeInteger(id) || !Number.isSafeInteger(revision) || !['pending', 'received', 'canceled'].includes(status)) return 'invalid';
       return transaction(() => {
         const purchase = getPurchase.get(id);
@@ -2201,7 +2238,7 @@ function openCatalog(filename) {
         const items = JSON.parse(purchase.itemsJson);
         if (status !== 'canceled') {
           if (!Array.isArray(received) || received.length !== items.length || items.some((item, index) =>
-            !Number.isSafeInteger(received[index]) || received[index] < item.receivedQuantity || received[index] > item.quantity
+            !Number.isSafeInteger(received[index]) || received[index] < item.receivedQuantity
           )) return 'invalid';
           if (invoicedCosts !== undefined && (!Array.isArray(invoicedCosts) ||
               invoicedCosts.length !== items.length || !invoicedCosts.every(isPrice))) return 'invalid';
@@ -2221,9 +2258,19 @@ function openCatalog(filename) {
       if (typeof name !== 'string' || !name.trim() || (id !== null && (!Number.isSafeInteger(id) || id < 1))) {
         return { status: 'invalid' };
       }
+          if (!Array.isArray(extraItems) || extraItems.length > 100 || extraItems.some((item) =>
+            !item || typeof item.name !== 'string' || !item.name.trim() || item.name.length > 200 ||
+            typeof item.itemCode !== 'string' || item.itemCode.length > 100
+          )) return 'invalid';
+          let nextId = items.reduce((highest, item) => Math.max(highest, item.id), 0);
+          for (const { name, itemCode } of extraItems) {
+            items.push({ id: ++nextId, name: name.trim(), itemCode: itemCode.trim() || null, unit: null,
+              quantity: 0, unitCostCents: 0, receivedQuantity: 0 });
+          }
       if (supplierId != null && (!Number.isSafeInteger(supplierId) || supplierId < 1)) return { status: 'invalid' };
       if (status !== undefined && (!['pending', 'confirmed', 'canceled'].includes(status) || (id === null && status !== 'pending'))) {
         return { status: 'invalid' };
+          if (extraItems.length && (invoicedCosts === undefined || received.slice(-extraItems.length).some((quantity) => quantity < 1))) return 'invalid';
       }
       return transaction(() => {
         if (supplierId != null && !getSupplier.get(supplierId)) return { status: 'invalid-supplier' };

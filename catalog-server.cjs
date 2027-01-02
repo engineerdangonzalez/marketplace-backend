@@ -64,7 +64,7 @@ function createCatalogServer(catalog, token, tls) {
     }
 
     const { operation, args } = payload ?? {};
-    const maxArgs = operation === 'recordSale' ? 9 : ['createCoupon', 'savePurchaseReceipt', 'recordPurchasePayment', 'saveCustomer'].includes(operation) ? 5 : 4;
+    const maxArgs = operation === 'recordSale' ? 9 : operation === 'savePurchaseReceipt' ? 6 : ['createCoupon', 'recordPurchasePayment', 'saveCustomer'].includes(operation) ? 5 : 4;
     if (!operations.has(operation) || !Array.isArray(args) || args.length > maxArgs) {
       return reply(400, { error: 'Operación inválida.' });
     }
