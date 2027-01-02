@@ -791,7 +791,7 @@ function openCatalog(filename) {
       CREATE TABLE IF NOT EXISTS customers (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL COLLATE NOCASE UNIQUE,
-        pricing TEXT NOT NULL CHECK (pricing IN ('cost', 'discount')),
+        pricing TEXT NOT NULL CHECK (pricing IN ('none', 'cost', 'discount')),
         basis_points INTEGER NOT NULL CHECK (basis_points BETWEEN 0 AND 10000),
         active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
       ) STRICT;
@@ -802,6 +802,24 @@ function openCatalog(filename) {
       const next = customerNumberGenerator(db);
       const assign = db.prepare('UPDATE customers SET customer_number = ? WHERE id = ?');
       for (const { id } of db.prepare('SELECT id FROM customers').all()) assign.run(next(), id);
+    }
+    const customerSchema = db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'customers'").get().sql;
+    if (!customerSchema.includes("'none'")) {
+      db.exec(`
+        CREATE TABLE customers_with_no_tariff (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+          pricing TEXT NOT NULL CHECK (pricing IN ('none', 'cost', 'discount')),
+          basis_points INTEGER NOT NULL CHECK (basis_points BETWEEN 0 AND 10000),
+          active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+          customer_number TEXT
+        ) STRICT;
+        INSERT INTO customers_with_no_tariff (id, name, pricing, basis_points, active, customer_number)
+          SELECT id, name, pricing, basis_points, active, customer_number FROM customers;
+        DROP TABLE customers;
+        ALTER TABLE customers_with_no_tariff RENAME TO customers;
+        CREATE UNIQUE INDEX customers_number ON customers (customer_number);
+      `);
     }
     if (!db.prepare('PRAGMA table_info(sales)').all().some(({ name }) => name === 'customer_json')) {
       db.exec('ALTER TABLE sales ADD COLUMN customer_json TEXT');
@@ -1045,6 +1063,7 @@ function openCatalog(filename) {
     return items.map((item) => {
       if (!item || !isPrice(item.baseCents ?? item.cents)) return null;
       const base = item.baseCents ?? item.cents;
+      if (customer.pricing === 'none') return base;
       const id = item.productId;
       const product = typeof id === 'string' && !id.startsWith('bulk:') && !id.startsWith('manual:')
         ? customerCatalogPrice.get(id) : null;
@@ -1990,7 +2009,8 @@ function openCatalog(filename) {
         if (!existing && lines.some(({ unit }) => unit !== null && !validUnit(unit))) return { status: 'invalid' };
         if (customerId != null && !Number.isSafeInteger(customerId)) return { status: 'invalid' };
         const customer = existing?.customerJson ? JSON.parse(existing.customerJson) : !existing && customerId != null ? customerById.get(customerId) : null;
-        if (customerId != null && (!customer || customer.id !== customerId || (!existing && !customer.active) || coupons.length)) return { status: 'customer-changed' };
+        const hasClientTariff = customer && customer.pricing !== 'none';
+        if (customerId != null && (!customer || customer.id !== customerId || (!existing && !customer.active) || (hasClientTariff && coupons.length))) return { status: 'customer-changed' };
         if (customerId == null && customer) return { status: 'invalid' };
         const savedLines = existing ? JSON.parse(existing.itemsJson) : null;
         for (const [index, line] of lines.entries()) {
@@ -2006,7 +2026,7 @@ function openCatalog(filename) {
           if (!existing && ((coupons.length && Boolean(protectedPrice) !== Boolean(variablePrice)) ||
               (product?.variablePrice && line.cents !== product.priceCents))) return { status: 'invalid' };
           if (protectedPrice) line.variablePrice = true;
-          if (!existing && customer && Boolean(protectedPrice) !== Boolean(variablePrice)) return { status: 'customer-changed' };
+          if (!existing && hasClientTariff && Boolean(protectedPrice) !== Boolean(variablePrice)) return { status: 'customer-changed' };
           if (existing) {
             if (savedLines[index]?.catalogProductId) line.catalogProductId = savedLines[index].catalogProductId;
             if (savedLines[index]?.bulkSale) line.bulkSale = true;
@@ -2020,7 +2040,8 @@ function openCatalog(filename) {
             }
           }
         }
-        if (!existing && customer && customerPrices(customer, items).some((price, index) => price !== lines[index].cents)) return { status: 'customer-changed' };
+        if (!existing && ((hasClientTariff && customerPrices(customer, items).some((price, index) => price !== lines[index].cents)) ||
+            (customer?.pricing === 'none' && items.some(({ baseCents }) => baseCents !== undefined)))) return { status: 'customer-changed' };
         const itemsJson = JSON.stringify(lines);
         if (!existing && lines.some((line, index) => {
           if (line.productId?.startsWith('bulk:')) {
@@ -2151,8 +2172,8 @@ function openCatalog(filename) {
     listCustomers() { return customers.all(); },
     saveCustomer(id, name, pricing, basisPoints, active) {
       if ((id !== null && !Number.isSafeInteger(id)) || typeof name !== 'string' || !name.trim() || name.trim().length > 120 ||
-          !['cost', 'discount'].includes(pricing) || typeof active !== 'boolean' || !Number.isInteger(basisPoints) ||
-          (pricing === 'cost' ? basisPoints !== 0 : basisPoints < 1 || basisPoints > 10000)) return 'invalid';
+          !['none', 'cost', 'discount'].includes(pricing) || typeof active !== 'boolean' || !Number.isInteger(basisPoints) ||
+          (pricing === 'discount' ? basisPoints < 1 || basisPoints > 10000 : basisPoints !== 0)) return 'invalid';
       return transaction(() => {
         const owner = customerByName.get(name.trim());
         if (owner && owner.id !== id) return 'duplicate';
