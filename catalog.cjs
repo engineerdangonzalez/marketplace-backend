@@ -1,3 +1,4 @@
+const { isDeepStrictEqual } = require('node:util');
 const { DatabaseSync } = require('node:sqlite');
 const { createHash, randomInt, randomUUID } = require('node:crypto');
 
@@ -977,11 +978,11 @@ function openCatalog(filename) {
     SELECT p.variable_price AS variablePrice FROM bulk_product_variants v JOIN products p ON p.code = v.product_code
     WHERE v.barcode = ? COLLATE NOCASE
   `);
+  const trackProductUnitsSold = db.prepare(productSaleUnitsInsert(true));
+  const getProductUnitsSold = db.prepare('SELECT units_sold FROM products WHERE code = ?');
   const getSaleByRequest = db.prepare('SELECT id, items_json AS itemsJson, payment_method AS paymentMethod, card_charge_json AS chargeJson, coupons_json AS couponsJson, cash_received_cents AS cashReceivedCents, payments_json AS paymentsJson, recorded_by AS recordedBy FROM sales WHERE request_id = ?');
 
   const kitColumns = 'id, name, coupon_id AS couponId, barcode';
-  const trackProductUnitsSold = db.prepare(productSaleUnitsInsert(true));
-  const getProductUnitsSold = db.prepare('SELECT units_sold FROM products WHERE code = ?');
   const listKits = db.prepare('SELECT ' + kitColumns + ' FROM kits ORDER BY name COLLATE NOCASE, id');
   const findKitByBarcode = db.prepare('SELECT ' + kitColumns + ' FROM kits WHERE barcode = ?');
   const createKit = db.prepare('INSERT INTO kits (name, barcode) VALUES (?, ?) RETURNING ' + kitColumns);
@@ -1895,6 +1896,7 @@ function openCatalog(filename) {
           );
           if (!existing && ((coupons.length && Boolean(protectedPrice) !== Boolean(variablePrice)) ||
               (product?.variablePrice && line.cents !== product.priceCents))) return { status: 'invalid' };
+          if (protectedPrice) line.variablePrice = true;
           if (existing) {
             if (savedLines[index]?.catalogProductId) line.catalogProductId = savedLines[index].catalogProductId;
             if (savedLines[index]?.bulkSale) line.bulkSale = true;
@@ -1907,7 +1909,6 @@ function openCatalog(filename) {
               if (catalogProductId) line.catalogProductId = catalogProductId;
             }
           }
-          if (protectedPrice) line.variablePrice = true;
         }
         const itemsJson = JSON.stringify(lines);
         if (!existing && lines.some((line) => {
@@ -1987,7 +1988,7 @@ function openCatalog(filename) {
             settings.basisPoints !== expectedCharge.basisPoints || settings.payer !== expectedCharge.payer) : expectedCharge !== null) {
           return { status: 'charge-changed' };
         }
-        if (existing) return existing.recordedBy === recordedBy && existing.itemsJson === itemsJson && existing.paymentMethod === paymentMethod &&
+        if (existing) return existing.recordedBy === recordedBy && isDeepStrictEqual(savedLines, lines) && existing.paymentMethod === paymentMethod &&
           existing.cashReceivedCents === cashReceivedCents && existing.paymentsJson === paymentsJson
           ? { status: 'saved', id: existing.id } : { status: 'invalid' };
 
