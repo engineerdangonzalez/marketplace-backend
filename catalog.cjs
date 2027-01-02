@@ -635,6 +635,16 @@ function openCatalog(filename) {
     if (!db.prepare('PRAGMA table_info(sale_commissions)').all().some(({ name }) => name === 'payment_method')) {
       db.exec("ALTER TABLE sale_commissions ADD COLUMN payment_method TEXT CHECK (payment_method IN ('cash', 'card', 'transfer'))");
     }
+    db.exec(`CREATE TABLE IF NOT EXISTS commission_payment_receipts (
+      id INTEGER PRIMARY KEY,
+      pdf_base64 TEXT NOT NULL
+    ) STRICT`);
+    if (!db.prepare('PRAGMA table_info(sale_commissions)').all().some(({ name }) => name === 'payment_requested_at')) {
+      db.exec('ALTER TABLE sale_commissions ADD COLUMN payment_requested_at TEXT');
+    }
+    if (!db.prepare('PRAGMA table_info(sale_commissions)').all().some(({ name }) => name === 'payment_receipt_id')) {
+      db.exec('ALTER TABLE sale_commissions ADD COLUMN payment_receipt_id INTEGER REFERENCES commission_payment_receipts(id)');
+    }
     if (!db.prepare('PRAGMA table_info(sales)').all().some(({ name }) => name === 'recorded_by')) {
       db.exec('ALTER TABLE sales ADD COLUMN recorded_by TEXT');
     }
@@ -872,11 +882,13 @@ function openCatalog(filename) {
   const removeCardCharge = db.prepare('DELETE FROM card_charge_settings WHERE id = 1');
 
   const listSales = db.prepare(`
-    SELECT sales.id, created_at AS createdAt, total_cents AS totalCents, item_count AS itemCount,
+    SELECT sales.id, sales.request_id AS requestId, created_at AS createdAt, total_cents AS totalCents, item_count AS itemCount,
       canceled_at AS canceledAt, sales.payment_method AS paymentMethod, items_json AS itemsJson,
       card_charge_json AS chargeJson, coupons_json AS couponsJson, payments_json AS paymentsJson,
       recorded_by AS recordedBy, sale_commissions.amount_cents AS commissionCents, sale_commissions.status AS commissionStatus,
-      sale_commissions.payment_method AS commissionPaymentMethod
+      sale_commissions.payment_method AS commissionPaymentMethod,
+      sale_commissions.payment_requested_at AS commissionRequestedAt,
+      sale_commissions.payment_receipt_id AS commissionReceiptId, sales.seller_name AS sellerName
     FROM sales LEFT JOIN sale_commissions ON sale_commissions.sale_id = sales.id AND sale_commissions.amount_cents > 0
     WHERE deleted_at IS NULL ORDER BY sales.id DESC
   `);
@@ -887,15 +899,40 @@ function openCatalog(filename) {
     WHERE status = 'waiting' AND amount_cents > 0 AND deleted_at IS NULL AND canceled_at IS NULL
   `);
   const confirmSaleCommission = db.prepare("UPDATE sale_commissions SET status = 'confirmed' WHERE sale_id = ? AND status = 'waiting'");
+  const requestCommissionPayment = db.prepare(`
+    WITH eligible AS MATERIALIZED (
+      SELECT sale_id FROM sale_commissions JOIN sales ON sales.id = sale_id
+      WHERE sale_id IN (SELECT value FROM json_each(?)) AND recorded_by = ? COLLATE NOCASE
+        AND status = 'confirmed' AND amount_cents > 0 AND canceled_at IS NULL AND deleted_at IS NULL
+    )
+    UPDATE sale_commissions
+    SET payment_requested_at = COALESCE(payment_requested_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    WHERE sale_id IN (SELECT sale_id FROM eligible) AND (SELECT count(*) FROM eligible) = ?
+  `);
   const paySaleCommissions = db.prepare(`
     WITH eligible AS MATERIALIZED (
       SELECT sale_id FROM sale_commissions JOIN sales ON sales.id = sale_id
       WHERE sale_id IN (SELECT value FROM json_each(?))
-        AND sale_commissions.status = 'confirmed' AND amount_cents > 0
+        AND sale_commissions.status = 'confirmed' AND amount_cents > 0 AND payment_requested_at IS NOT NULL
         AND canceled_at IS NULL AND deleted_at IS NULL
     )
     UPDATE sale_commissions SET status = 'paid', payment_method = ?, paid_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
     WHERE sale_id IN (SELECT sale_id FROM eligible) AND (SELECT count(*) FROM eligible) = ?
+  `);
+  const insertCommissionReceipt = db.prepare('INSERT INTO commission_payment_receipts (pdf_base64) VALUES (?) RETURNING id');
+  const commissionReceipt = db.prepare('SELECT pdf_base64 AS pdfBase64 FROM commission_payment_receipts WHERE id = ?');
+  const listCommissionPayments = db.prepare(`
+    SELECT c.payment_receipt_id AS id, c.paid_at AS paidAt, c.payment_method AS method,
+      c.amount_cents AS amountCents, s.request_id AS requestId, s.recorded_by AS username
+    FROM sale_commissions c JOIN sales s ON s.id = c.sale_id
+    WHERE c.payment_receipt_id IS NOT NULL
+    ORDER BY c.payment_receipt_id DESC, s.id
+  `);
+  const attachCommissionReceipt = db.prepare(`
+    UPDATE sale_commissions SET payment_receipt_id = ? WHERE sale_id IN (SELECT value FROM json_each(?))
+  `);
+  const commissionOwners = db.prepare(`
+    SELECT DISTINCT recorded_by AS username FROM sales WHERE id IN (SELECT value FROM json_each(?))
   `);
   const saleRequest = db.prepare('SELECT request_id AS requestId, created_at AS createdAt FROM sales WHERE id = ? AND deleted_at IS NULL');
   const saleDay = new Intl.DateTimeFormat('sv-SE', {
@@ -911,7 +948,7 @@ function openCatalog(filename) {
       }
     }
   }
-  const cancellationCode = (requestId) => createHash('sha256').update(requestId).digest('hex').slice(0, 12).toUpperCase();
+  const saleFolio = (requestId) => createHash('sha256').update(requestId).digest('hex').slice(0, 12).toUpperCase();
   const cancelSale = db.prepare(`
     UPDATE sales SET canceled_at = coalesce(canceled_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     WHERE id = ? AND deleted_at IS NULL RETURNING canceled_at AS canceledAt
@@ -1660,7 +1697,7 @@ function openCatalog(filename) {
       if (!Number.isSafeInteger(id) || id < 1) return null;
       if (typeof code !== 'string') return null;
       const sale = saleRequest.get(id);
-      if (!sale || cancellationCode(sale.requestId) !== code.trim().toUpperCase()) return null;
+      if (!sale || saleFolio(sale.requestId) !== code.trim().toUpperCase()) return null;
       const createdAt = Date.parse(sale.createdAt);
       if (!Number.isFinite(createdAt)) return null;
       const age = Date.parse(saleDay.format(new Date())) - Date.parse(saleDay.format(createdAt));
@@ -1681,18 +1718,49 @@ function openCatalog(filename) {
       saveCardCharge.run(settings.name.trim(), settings.basisPoints, 'business');
       return true;
     },
-    markSaleCommissionPaid(id, paymentMethod = 'cash') {
+    requestCommissionPayment(username, ids) {
+      if (typeof username !== 'string' || !username || !Array.isArray(ids) || !ids.length ||
+          ids.some((id) => !Number.isSafeInteger(id) || id < 1) || new Set(ids).size !== ids.length) return false;
+      return transaction(() => {
+        confirmMatureCommissions();
+        return requestCommissionPayment.run(JSON.stringify(ids), username, ids.length).changes === ids.length;
+      });
+    },
+    markSaleCommissionPaid(id, paymentMethod = 'cash', pdfBase64 = null) {
       const ids = Array.isArray(id) ? id : [id];
       if (!ids.length || ids.some((saleId) => !Number.isSafeInteger(saleId) || saleId < 1) ||
           !['cash', 'card', 'transfer'].includes(paymentMethod)) return false;
+      if (pdfBase64 !== null && (typeof pdfBase64 !== 'string' || pdfBase64.length > 2_000_000 ||
+          !/^JVBERi0[A-Za-z0-9+/]*={0,2}$/.test(pdfBase64) || pdfBase64.length % 4 !== 0)) return false;
+      const saleIds = JSON.stringify(ids);
       return transaction(() => {
+        if (pdfBase64 !== null) {
+          const owners = commissionOwners.all(saleIds);
+          if (owners.length !== 1 || !owners[0].username) return false;
+        }
         confirmMatureCommissions();
-        return paySaleCommissions.run(JSON.stringify(ids), paymentMethod, ids.length).changes === ids.length;
+        if (paySaleCommissions.run(saleIds, paymentMethod, ids.length).changes !== ids.length) return false;
+        if (pdfBase64 !== null) attachCommissionReceipt.run(insertCommissionReceipt.get(pdfBase64).id, saleIds);
+        return true;
       });
+    },
+    listCommissionPayments() {
+      const payments = new Map();
+      for (const { id, paidAt, method, amountCents, requestId, username } of listCommissionPayments.all()) {
+        if (!payments.has(id)) payments.set(id, { id, paidAt, method, username, totalCents: 0, sales: [] });
+        const payment = payments.get(id);
+        payment.totalCents += amountCents;
+        payment.sales.push({ folio: saleFolio(requestId), amountCents });
+      }
+      return [...payments.values()];
+    },
+    getCommissionPaymentReceipt(id) {
+      if (!Number.isSafeInteger(id) || id < 1) return null;
+      return commissionReceipt.get(id)?.pdfBase64 ?? null;
     },
     listSales() {
       confirmMatureCommissions();
-      return listSales.all().map(({ itemsJson, chargeJson, couponsJson, paymentsJson, ...sale }) => {
+      return listSales.all().map(({ itemsJson, chargeJson, couponsJson, paymentsJson, commissionReceiptId, commissionRequestedAt, sellerName, requestId, ...sale }) => {
         const items = JSON.parse(itemsJson);
         const cardCharge = chargeJson ? JSON.parse(chargeJson) : null;
         const coupons = JSON.parse(couponsJson ?? '[]');
@@ -1713,7 +1781,10 @@ function openCatalog(filename) {
           ? characters.slice(0, 99).join('').trimEnd() + '…'
           : characters.join('');
         return {
-          ...sale, productSummary, cardCharge, coupons,
+          ...sale, folio: saleFolio(requestId), productSummary, cardCharge, coupons,
+          ...(commissionReceiptId !== null && { commissionReceiptId }),
+          ...(commissionRequestedAt !== null && { commissionRequestedAt }),
+          ...(sellerName !== null && { sellerName }),
           ...(splitPayment && { splitPayment }),
           ...(paymentAmounts && { paymentAmounts }),
         };
@@ -1744,8 +1815,9 @@ function openCatalog(filename) {
       if (!Number.isSafeInteger(id) || id < 1) return null;
       const sale = getSaleTicket.get(id);
       if (!sale) return null;
+      const folio = saleFolio(sale.requestId);
       return {
-        id: sale.id, cancellationCode: cancellationCode(sale.requestId), paymentMethod: sale.paymentMethod, pdfBase64: sale.pdfBase64, createdAt: sale.createdAt, items: JSON.parse(sale.itemsJson),
+        id: sale.id, folio, cancellationCode: folio, paymentMethod: sale.paymentMethod, pdfBase64: sale.pdfBase64, createdAt: sale.createdAt, items: JSON.parse(sale.itemsJson),
         cardCharge: sale.chargeJson ? JSON.parse(sale.chargeJson) : null,
         coupons: JSON.parse(sale.couponsJson ?? '[]'), cashReceivedCents: sale.cashReceivedCents, recordedBy: sale.recordedBy, sellerName: sale.sellerName,
         ...(sale.paymentsJson && { splitPayment: JSON.parse(sale.paymentsJson) }),

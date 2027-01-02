@@ -174,11 +174,12 @@ test('records one sale across retries and validates fractional line totals', () 
     const summaries = catalog.listSales();
     assert.equal(summaries.length, 1);
     assert.deepEqual({ ...summaries[0], createdAt: undefined }, {
-      id: sale.id, createdAt: undefined, totalCents: 302, itemCount: 1, canceledAt: null, paymentMethod: null, cardCharge: null, productSummary: '1.5 Cable', coupons: [], recordedBy: null, commissionCents: null, commissionStatus: null, commissionPaymentMethod: null,
+      id: sale.id, folio: catalog.getSaleTicket(sale.id).cancellationCode, createdAt: undefined, totalCents: 302, itemCount: 1, canceledAt: null, paymentMethod: null, cardCharge: null, productSummary: '1.5 Cable', coupons: [], recordedBy: null, commissionCents: null, commissionStatus: null, commissionPaymentMethod: null,
     });
     assert.ok(Number.isFinite(Date.parse(summaries[0].createdAt)));
     const { cancellationCode } = catalog.getSaleTicket(sale.id);
     assert.match(cancellationCode, /^[A-F0-9]{12}$/);
+    assert.equal(catalog.getSaleTicket(sale.id).folio, cancellationCode);
     assert.equal(catalog.cancelSale(sale.id), null);
     assert.equal(catalog.cancelSale(sale.id, 'wrong'), null);
     assert.equal(catalog.listSales()[0].canceledAt, null);
@@ -292,6 +293,16 @@ test('confirms commissions only after the cancellation window and pays them once
     assert.equal(statuses.get(waiting), 'waiting');
     assert.equal(statuses.get(mature), 'confirmed');
     assert.equal(catalog.markSaleCommissionPaid([mature, waiting], 'transfer'), false);
+    assert.equal(catalog.markSaleCommissionPaid([mature], 'transfer'), false);
+    assert.equal(catalog.requestCommissionPayment('Otro', [mature]), false);
+    assert.equal(catalog.requestCommissionPayment('Cajero', [mature, waiting]), false);
+    assert.equal(catalog.listSales().find(({ id }) => id === mature).commissionRequestedAt, undefined);
+    assert.equal(catalog.requestCommissionPayment('Cajero', [canceled]), false);
+    assert.equal(catalog.requestCommissionPayment('Cajero', [mature]), true);
+    const requestedAt = catalog.listSales().find(({ id }) => id === mature).commissionRequestedAt;
+    assert.ok(Number.isFinite(Date.parse(requestedAt)));
+    assert.equal(catalog.requestCommissionPayment('Cajero', [mature]), true);
+    assert.equal(catalog.listSales().find(({ id }) => id === mature).commissionRequestedAt, requestedAt);
     assert.equal(catalog.markSaleCommissionPaid([mature], 'transfer'), true);
     assert.equal(catalog.listSales().find((sale) => sale.id === mature).commissionPaymentMethod, 'transfer');
     assert.equal(catalog.markSaleCommissionPaid(mature), false);

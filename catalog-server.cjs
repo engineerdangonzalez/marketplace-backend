@@ -12,7 +12,7 @@ const catalogOperations = [
   'listQuotationItems', 'setQuotationItemCost', 'addQuotationItem', 'addManualQuotationItem', 'updateManualQuotationItem', 'promoteManualQuotationItem', 'updateQuotationItem', 'deleteQuotationItem', 'setQuotationItemReviewed',
   'listKits', 'findKitByBarcode', 'createKit', 'renameKit', 'setKitCoupon', 'deleteKit', 'listKitProducts', 'addKitProduct', 'addKitBulkProduct', 'saveKitManualProduct', 'updateKitProduct', 'removeKitProduct',
   'listSuppliers', 'saveSupplier', 'deleteSupplier', 'listSupplierProducts', 'importSupplierProducts', 'saveSupplierProduct', 'copyProductPurchasePrice', 'copySupplierPurchasePrices', 'deleteSupplierProduct',
-  'listCoupons', 'createCoupon', 'updateCouponLimits', 'deleteCoupon', 'getCardCharge', 'saveCardCharge', 'listSales', 'markSaleCommissionPaid', 'recordSale', 'getSaleTicket', 'cancelSale', 'deleteSale',
+  'listCoupons', 'createCoupon', 'updateCouponLimits', 'deleteCoupon', 'getCardCharge', 'saveCardCharge', 'listSales', 'markSaleCommissionPaid', 'requestCommissionPayment', 'getCommissionPaymentReceipt', 'listCommissionPayments', 'recordSale', 'getSaleTicket', 'cancelSale', 'deleteSale',
   'listQuotations', 'saveQuotation', 'deleteQuotation', 'listPurchases', 'createPurchase', 'savePurchaseReceipt', 'savePurchaseOrderNumber', 'recordPurchasePayment', 'getPurchasePaymentEvidence', 'savePurchasePaymentEvidence',
   'listBrands', 'saveBrand', 'deleteBrand', 'listCategories', 'saveCategory', 'deleteCategory', 'listUnits', 'saveUnit', 'deleteUnit',
   'updateProducts', 'importProducts', 'listProductPhotos', 'listProducts',
@@ -73,6 +73,9 @@ function createCatalogServer(catalog, token, tls) {
     }
 
     try {
+      if (operation === 'requestCommissionPayment') {
+        return reply(200, { result: catalog.requestCommissionPayment(request.headers['x-marketplace-user'], args[0]) });
+      }
       if (operation === 'recordSale') {
         const username = request.headers['x-marketplace-user'] ?? null;
         if (username !== null && !/^[A-Za-z0-9_.-]{3,40}$/.test(username)) {
