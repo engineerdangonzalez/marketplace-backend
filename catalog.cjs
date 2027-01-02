@@ -2237,9 +2237,19 @@ function openCatalog(filename) {
         if (!purchase || purchase.status !== 'pending' || purchase.revision !== revision) return 'stale';
         const items = JSON.parse(purchase.itemsJson);
         if (status !== 'canceled') {
+          if (!Array.isArray(extraItems) || extraItems.length > 100 || extraItems.some((item) =>
+            !item || typeof item.name !== 'string' || !item.name.trim() || item.name.length > 200 ||
+            typeof item.itemCode !== 'string' || item.itemCode.length > 100
+          )) return 'invalid';
+          let nextId = items.reduce((highest, item) => Math.max(highest, item.id), 0);
+          for (const { name, itemCode } of extraItems) {
+            items.push({ id: ++nextId, name: name.trim(), itemCode: itemCode.trim() || null, unit: null,
+              quantity: 0, unitCostCents: 0, receivedQuantity: 0 });
+          }
           if (!Array.isArray(received) || received.length !== items.length || items.some((item, index) =>
             !Number.isSafeInteger(received[index]) || received[index] < item.receivedQuantity
           )) return 'invalid';
+          if (extraItems.length && (invoicedCosts === undefined || received.slice(-extraItems.length).some((quantity) => quantity < 1))) return 'invalid';
           if (invoicedCosts !== undefined && (!Array.isArray(invoicedCosts) ||
               invoicedCosts.length !== items.length || !invoicedCosts.every(isPrice))) return 'invalid';
           items.forEach((item, index) => {
@@ -2258,19 +2268,9 @@ function openCatalog(filename) {
       if (typeof name !== 'string' || !name.trim() || (id !== null && (!Number.isSafeInteger(id) || id < 1))) {
         return { status: 'invalid' };
       }
-          if (!Array.isArray(extraItems) || extraItems.length > 100 || extraItems.some((item) =>
-            !item || typeof item.name !== 'string' || !item.name.trim() || item.name.length > 200 ||
-            typeof item.itemCode !== 'string' || item.itemCode.length > 100
-          )) return 'invalid';
-          let nextId = items.reduce((highest, item) => Math.max(highest, item.id), 0);
-          for (const { name, itemCode } of extraItems) {
-            items.push({ id: ++nextId, name: name.trim(), itemCode: itemCode.trim() || null, unit: null,
-              quantity: 0, unitCostCents: 0, receivedQuantity: 0 });
-          }
       if (supplierId != null && (!Number.isSafeInteger(supplierId) || supplierId < 1)) return { status: 'invalid' };
       if (status !== undefined && (!['pending', 'confirmed', 'canceled'].includes(status) || (id === null && status !== 'pending'))) {
         return { status: 'invalid' };
-          if (extraItems.length && (invoicedCosts === undefined || received.slice(-extraItems.length).some((quantity) => quantity < 1))) return 'invalid';
       }
       return transaction(() => {
         if (supplierId != null && !getSupplier.get(supplierId)) return { status: 'invalid-supplier' };
