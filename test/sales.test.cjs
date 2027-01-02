@@ -3,6 +3,48 @@ const { randomUUID } = require('node:crypto');
 const { test } = require('node:test');
 const { openCatalog } = require('../catalog.cjs');
 
+test('applies customer purchase costs or discounts and saves the customer with the sale', () => {
+  const catalog = openCatalog(':memory:');
+  try {
+    assert.equal(catalog.saveCustomer(null, 'Cliente A', 'cost', 0, true), 'saved');
+    assert.equal(catalog.saveCustomer(null, 'Cliente B', 'discount', 1000, true), 'saved');
+    assert.equal(catalog.saveProduct({ code: 'C100', name: 'Producto', priceCents: 1000, buyPriceCents: 600, offerPriceCents: 900, offerEnabled: true }, null).status, 'saved');
+    assert.equal(catalog.saveProduct({ code: 'C200', name: 'Variable', priceCents: 800, buyPriceCents: 400, variablePrice: true }, null).status, 'saved');
+    const [cost, discount] = catalog.listCustomers();
+    assert.match(cost.customerNumber, /^CL-\d{6}$/);
+    assert.match(discount.customerNumber, /^CL-\d{6}$/);
+    assert.notEqual(cost.customerNumber, discount.customerNumber);
+    const items = [catalog.find('C100'), catalog.find('C200')].map((product) => ({
+      productId: product.id, code: product.code, name: product.name, quantity: 1,
+      cents: product.offerPriceCents ?? product.priceCents, totalCents: product.offerPriceCents ?? product.priceCents,
+      variablePrice: Boolean(product.variablePrice),
+    }));
+    assert.deepEqual(catalog.quoteCustomerPrices(cost.id, items), [600, 800]);
+    assert.deepEqual(catalog.quoteCustomerPrices(discount.id, items), [900, 800]);
+    const priced = [{ ...items[0], baseCents: 900, cents: 600, totalCents: 600 }, items[1]];
+    assert.equal(catalog.recordSale(randomUUID(), items, null, 'cash', null, [], null, null, null, 0, null, cost.id).status, 'customer-changed');
+    assert.equal(catalog.createCoupon('COSTTEST', 500, false), 'saved');
+    const [coupon] = catalog.listCoupons();
+    const stackedDiscount = [{ ...items[0], baseCents: 900, cents: 810, totalCents: 810 }, items[1]];
+    assert.equal(catalog.recordSale(randomUUID(), stackedDiscount, null, 'cash', null, [], null, null, null, 0, null, discount.id).status, 'customer-changed');
+    const regularDiscount = [{ ...items[0], baseCents: 1000, cents: 900, totalCents: 900 }, items[1]];
+    assert.equal(catalog.recordSale(randomUUID(), regularDiscount, null, 'cash', null, [coupon], null, null, null, 0, null, discount.id).status, 'customer-changed');
+    assert.equal(catalog.recordSale(randomUUID(), priced, null, 'cash', null, [coupon], null, null, null, 0, null, cost.id).status, 'customer-changed');
+    const key = randomUUID();
+    const sale = catalog.recordSale(key, priced, null, 'cash', null, [], null, null, 'Cajero', 500, null, cost.id);
+    assert.equal(sale.status, 'saved');
+    assert.equal(catalog.saveCustomer(cost.id, 'Cliente renombrado', 'cost', 0, false), 'saved');
+    assert.deepEqual(catalog.recordSale(key, priced, null, 'cash', null, [], null, null, 'Cajero', 500, null, cost.id), sale);
+    assert.equal(catalog.listSales()[0].customer.name, 'Cliente A');
+    assert.equal(catalog.listCustomers().find(({ id }) => id === cost.id).customerNumber, cost.customerNumber);
+    assert.equal(catalog.listSales()[0].totalCents, 1400);
+    assert.equal(catalog.listSales()[0].commissionCents, null);
+    assert.equal(catalog.listSales()[0].commissionStatus, null);
+  } finally {
+    catalog.close();
+  }
+});
+
 test('lists the coupons saved with a sale after the coupons are deleted', () => {
   const catalog = openCatalog(':memory:');
   try {

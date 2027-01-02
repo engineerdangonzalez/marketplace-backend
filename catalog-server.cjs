@@ -12,8 +12,8 @@ const catalogOperations = [
   'listQuotationItems', 'setQuotationItemCost', 'addQuotationItem', 'addManualQuotationItem', 'updateManualQuotationItem', 'promoteManualQuotationItem', 'updateQuotationItem', 'deleteQuotationItem', 'setQuotationItemReviewed',
   'listKits', 'findKitByBarcode', 'createKit', 'renameKit', 'setKitCoupon', 'deleteKit', 'listKitProducts', 'addKitProduct', 'addKitBulkProduct', 'saveKitManualProduct', 'updateKitProduct', 'removeKitProduct',
   'listSuppliers', 'saveSupplier', 'deleteSupplier', 'listSupplierProducts', 'importSupplierProducts', 'saveSupplierProduct', 'copyProductPurchasePrice', 'copySupplierPurchasePrices', 'deleteSupplierProduct',
-  'listCoupons', 'createCoupon', 'updateCouponLimits', 'deleteCoupon', 'getCardCharge', 'saveCardCharge', 'listSales', 'markSaleCommissionPaid', 'requestCommissionPayment', 'getCommissionPaymentReceipt', 'listCommissionPayments', 'recordSale', 'getSaleTicket', 'cancelSale', 'deleteSale',
-  'listQuotations', 'saveQuotation', 'deleteQuotation', 'listPurchases', 'createPurchase', 'savePurchaseReceipt', 'savePurchaseOrderNumber', 'recordPurchasePayment', 'getPurchasePaymentEvidence', 'savePurchasePaymentEvidence',
+  'listCoupons', 'createCoupon', 'updateCouponLimits', 'deleteCoupon', 'getCardCharge', 'saveCardCharge', 'getPurchaseCostCardRate', 'savePurchaseCostCardRate', 'listSales', 'markSaleCommissionPaid', 'requestCommissionPayment', 'getCommissionPaymentReceipt', 'listCommissionPayments', 'recordSale', 'getSaleTicket', 'cancelSale', 'deleteSale',
+  'listQuotations', 'saveQuotation', 'deleteQuotation', 'listCustomers', 'saveCustomer', 'quoteCustomerPrices', 'listPurchases', 'createPurchase', 'savePurchaseReceipt', 'savePurchaseOrderNumber', 'recordPurchasePayment', 'getPurchasePaymentEvidence', 'savePurchasePaymentEvidence',
   'listBrands', 'saveBrand', 'deleteBrand', 'listCategories', 'saveCategory', 'deleteCategory', 'listUnits', 'saveUnit', 'deleteUnit',
   'updateProducts', 'importProducts', 'listProductPhotos', 'listProducts',
 ];
@@ -64,7 +64,7 @@ function createCatalogServer(catalog, token, tls) {
     }
 
     const { operation, args } = payload ?? {};
-    const maxArgs = operation === 'recordSale' ? 8 : ['createCoupon', 'savePurchaseReceipt', 'recordPurchasePayment'].includes(operation) ? 5 : 4;
+    const maxArgs = operation === 'recordSale' ? 9 : ['createCoupon', 'savePurchaseReceipt', 'recordPurchasePayment', 'saveCustomer'].includes(operation) ? 5 : 4;
     if (!operations.has(operation) || !Array.isArray(args) || args.length > maxArgs) {
       return reply(400, { error: 'Operación inválida.' });
     }
@@ -89,7 +89,7 @@ function createCatalogServer(catalog, token, tls) {
         try { sellerName = decodeURIComponent(request.headers['x-marketplace-seller-name'] ?? '').trim() || null; }
         catch { /* Older or malformed headers fall back to the username. */ }
         const saleArgs = Array.from({ length: 8 }, (_, index) => args[index]);
-        return reply(200, { result: catalog.recordSale(...saleArgs, username, Number(rate), sellerName) });
+        return reply(200, { result: catalog.recordSale(...saleArgs, username, Number(rate), sellerName, args[8]) });
       }
       return reply(200, { result: catalog[operation](...args) });
     } catch {
